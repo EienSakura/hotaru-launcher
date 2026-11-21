@@ -115,9 +115,11 @@ Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeNam
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-; 仅运行写入或迁移开机启动项的短命令。常驻程序由用户从开始菜单启动。
+; 先完成开机启动项的写入或迁移，再处理完成页的启动选项。
 Filename: "{app}\{#MyAppExeName}"; Parameters: "{code:AutostartSetupArgs}"; \
     Flags: runhidden waituntilterminated
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; \
+    Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--remove-autostart"; \
