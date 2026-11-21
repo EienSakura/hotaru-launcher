@@ -2469,6 +2469,23 @@ int main(int argc, char* argv[])
 #endif
         // 页面本身：更新操作隐藏禁用，仓库和发布页提供可用入口。
         AboutPage page;
+        const auto appIcon = Utils::appIcon();
+        const auto sizes = appIcon.availableSizes();
+        const auto* brand = page.findChild<QLabel*>(QStringLiteral("aboutAppIcon"));
+        const auto pixmap = brand ? brand->pixmap() : QPixmap();
+        has("关于页显示嵌入的应用图标",
+            brand && !pixmap.isNull() && QApplication::windowIcon().cacheKey() == appIcon.cacheKey()
+                && pixmap.toImage() == appIcon.pixmap(brand->size(), brand->devicePixelRatioF()).toImage());
+        has("应用图标具备托盘和高 DPI 所用的尺寸",
+            sizes.contains(QSize(16, 16)) && sizes.contains(QSize(32, 32))
+                && sizes.contains(QSize(64, 64)) && sizes.contains(QSize(128, 128)));
+        const auto rounded = appIcon.pixmap(32, 32).toImage();
+        has("应用图标四角透明，图案中心可见", !rounded.isNull()
+            && rounded.pixelColor(rounded.rect().topLeft()).alpha() == 0
+            && rounded.pixelColor(rounded.rect().topRight()).alpha() == 0
+            && rounded.pixelColor(rounded.rect().bottomLeft()).alpha() == 0
+            && rounded.pixelColor(rounded.rect().bottomRight()).alpha() == 0
+            && rounded.pixelColor(rounded.rect().center()).alpha() == 255);
         QSet<const QWidget*> laidOut;
         std::function<void(QLayout*)> walk = [&](QLayout* l) {
             if (!l)

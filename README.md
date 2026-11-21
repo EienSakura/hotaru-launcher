@@ -1,5 +1,7 @@
 # 萤 · Hotaru
 
+<img src="docs/images/hotaru-icon-256.png" width="112" height="112" alt="Hotaru 应用图标">
+
 一款 Windows 桌面启动器。
 
 [使用指南](docs/usage.md) · [功能变更](docs/changes.md) · [开发说明](docs/development.md)

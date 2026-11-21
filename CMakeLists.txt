@@ -35,7 +35,7 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTORCC OFF)   # 本项目没有 .qrc（图标走 resources/ltool.rc）
+set(CMAKE_AUTORCC OFF)   # Qt 资源显式嵌入，Windows 程序图标由资源脚本编译。
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent Network Svg)
 
@@ -54,24 +54,9 @@ set_property(DIRECTORY "${qlementine_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE
 
 qt_standard_project_setup()
 
-# 图标生成工具（构建期产出 resources/ltool.ico，嵌入 exe 与安装包）
-add_executable(genicon tools/genicon.cpp)
+# 日常构建使用仓库内的图标资源。更换原图后可单独构建并运行 genicon。
+add_executable(genicon EXCLUDE_FROM_ALL tools/genicon.cpp)
 target_link_libraries(genicon PRIVATE Qt6::Gui)
-set(ICON_FILE ${CMAKE_CURRENT_SOURCE_DIR}/resources/ltool.ico)
-if(NOT EXISTS "${ICON_FILE}")
-    add_custom_command(
-        OUTPUT ${ICON_FILE}
-        COMMAND $<TARGET_FILE:genicon> ${ICON_FILE}
-        DEPENDS genicon
-        COMMENT "genicon: 生成 ltool.ico"
-        VERBATIM
-    )
-    add_custom_target(appicon DEPENDS ${ICON_FILE})
-else()
-    add_custom_target(appicon
-        COMMENT "ltool.ico 已在位，跳过重复生成"
-    )
-endif()
 
 # ============================================================================
 # ltoolcore.dll —— 主程序和 DLL 插件共用的一份实现
@@ -209,6 +194,15 @@ qt_add_library(ltoolcore SHARED
     src/LauncherGrid.cpp
     src/LauncherSkin.cpp
     src/SearchWindow.cpp
+)
+qt_add_resources(ltoolcore hotaru_brand
+    PREFIX "/hotaru"
+    BASE "resources/branding"
+    FILES
+        resources/branding/hotaru-icon-16.png
+        resources/branding/hotaru-icon-32.png
+        resources/branding/hotaru-icon-64.png
+        resources/branding/hotaru-icon-128.png
 )
 set_target_properties(ltoolcore PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON
     # 导入库（1.7MB）挪出 Release 树：安装包按 build\Release\* 递归收走，躺在里面的
@@ -381,7 +375,6 @@ target_compile_definitions(ltool PRIVATE
     HOTARU_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
     HOTARU_VERSION_MINOR=${PROJECT_VERSION_MINOR}
     HOTARU_VERSION_PATCH=${PROJECT_VERSION_PATCH})
-add_dependencies(ltool appicon)
 target_link_libraries(ltool PRIVATE ltoolcore)
 ltool_target_setup(ltool)
 

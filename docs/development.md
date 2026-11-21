@@ -121,6 +121,17 @@ $pluginVersion = '1.0.0'
 
 `HotaruDev.exe` 使用独立的单实例通道、`data-dev`、`ltool-plugins-dev`、`HotaruDev` 登录项与默认 **Ctrl+Alt+H**，不迁移旧数据，不写资源管理器菜单。开发版测试数据覆盖变量为 `HOTARU_DEV_DATA_DIR`。正式版默认 `HOTARU_DEV_BUILD=OFF`，原来的构建和安装器用法不变。参见[实机测试清单](development-testing.md)。
 
+### 更新应用图标
+
+原图位于 `resources/branding/hotaru-icon.png`。在仓库根目录构建并运行图标工具。
+
+```powershell
+cmake --build build --config Release --target genicon
+./build/Release/genicon.exe resources/branding/hotaru-icon.png .
+```
+
+工具会为 Qt 使用的四个 PNG、README 的 256 像素 PNG，以及程序和安装器共用的 `resources/ltool.ico` 生成透明圆角。生成后重新构建 `ltool`。
+
 ## 工具插件
 
 Hotaru 新产出的插件分发包文件名统一使用小写 `hotaru-plugin-` 前缀，例如 `hotaru-plugin-lan-core-1.0.0-x64.zip`。打包时检查此前缀，导入时按包内 DLL 元数据判断 ID、接口版本和依赖。此规则不改动 DLL 名、包内 ID、历史发布附件、SDK、主题或宿主包。

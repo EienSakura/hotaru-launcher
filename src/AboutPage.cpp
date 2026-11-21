@@ -81,6 +81,7 @@ AboutPage::AboutPage(QWidget* parent)
     auto* identity = new QHBoxLayout;
     identity->setSpacing(10);
     auto* icon = new QLabel(hero);
+    icon->setObjectName(QStringLiteral("aboutAppIcon"));
     icon->setFixedSize(39, 39);
     icon->setPixmap(Utils::appIcon().pixmap(QSize(39, 39), devicePixelRatioF()));
     identity->addWidget(icon, 0, Qt::AlignVCenter);
