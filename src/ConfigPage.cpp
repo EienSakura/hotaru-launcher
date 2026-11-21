@@ -688,13 +688,14 @@ QLabel#pageTitle { font-size: 21pt; font-weight: 700; }
 QLabel#muted, QLabel#settingsSaveStatus { color: @muted; }
 QLabel#settingsSaveStatus[saveError="true"] { color: @bad; }
 QLabel#settingRowTitle { font-weight: 600; }
-QLabel#pinStatus { color: @muted; background: @field; border-radius: 5px; padding: 3px 6px; }
+QLabel#pinStatus { color: @muted; background: @field; border-radius: 7px; padding: 3px 8px; }
 QLabel#pinStatus[active="true"] { color: @okText; }
 QPushButton#pinnedAddButton { border: 1px solid @primary; border-radius: 8px; padding: 6px 12px; color: @onPrimary; background: @primary; }
 QPushButton#pinnedAddButton:hover { background: @accent; }
 QPushButton#pinnedAddButton:focus { border: 2px solid @text; }
 QFrame#settingsDivider { background: @line; }
 QFrame#settingsFooter { border-top: 1px solid @line; background: @group; }
+QDialog#hotaruSettings QFrame#settingsFooter { border: none; background: transparent; }
 QFrame#pinnedSection { background: @group; border: 1px solid @line; border-radius: 13px; }
 QGroupBox {
     background: @group; color: @text; border: 1px solid @line; border-radius: 13px;
@@ -718,7 +719,18 @@ QListWidget { background: @field; color: @text; border: 1px solid @line; border-
 QListWidget::item { border-bottom: 1px solid @line; padding: 0 8px; }
 QListWidget::item:selected { background: @selBg; color: @text; }
 QListWidget#settingsAppRoots::item { min-height: 28px; }
+QListWidget#pinnedApps, QListWidget#pinnedApps > QWidget#qt_scrollarea_viewport {
+    background: transparent; border: none; outline: none;
+}
+QListWidget#pinnedApps::item, QListWidget#pinnedApps::item:selected {
+    background: transparent; border: none; padding: 0;
+}
+QFrame#pinnedAppRow { background: @group; border: 1px solid @line; border-radius: 10px; }
+QFrame#pinnedAppRow[selected="true"] { background: @hover; border-color: @accent; }
 )QSS";
+
+constexpr int kPinnedRowHeight = 52;
+constexpr int kPinnedRowSpacing = 3;
 
 } // namespace
 
@@ -1134,11 +1146,28 @@ ConfigPage::ConfigPage(QWidget* parent)
     pinned->setObjectName(QStringLiteral("pinnedSection"));
     pinned->setAccessibleName(QStringLiteral("固定软件"));
     auto* pinnedLay = new QVBoxLayout(pinned);
-    pinnedLay->setContentsMargins(12, 6, 12, 11);
+    pinnedLay->setContentsMargins(12, 7, 12, 10);
     pinnedLay->setSpacing(6);
     m_pinnedApps = new QListWidget(pinned);
     m_pinnedApps->setObjectName(QStringLiteral("pinnedApps"));
+    m_pinnedApps->setAccessibleName(QStringLiteral("固定软件列表"));
     m_pinnedApps->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_pinnedApps->setSpacing(kPinnedRowSpacing);
+    connect(m_pinnedApps->selectionModel(), &QItemSelectionModel::selectionChanged, this,
+            [this](const QItemSelection& selected, const QItemSelection& deselected) {
+        const auto updateRows = [this](const QItemSelection& items, bool active) {
+            for (const auto& index : items.indexes()) {
+                if (auto* row = m_pinnedApps->indexWidget(index)) {
+                    row->setProperty("selected", active);
+                    row->style()->unpolish(row);
+                    row->style()->polish(row);
+                    row->update();
+                }
+            }
+        };
+        updateRows(deselected, false);
+        updateRows(selected, true);
+    });
     auto* pinnedRow = new QWidget(pinnedSection);
     auto* pinnedRowLay = new QHBoxLayout(pinnedRow);
     pinnedRowLay->setContentsMargins(0, 0, 0, 0);
@@ -1488,21 +1517,24 @@ void ConfigPage::refreshAppearance()
     const auto pinnedApps = hotaruCfg.pinnedApps;
     m_pinnedCount->setText(QStringLiteral("· %1 项").arg(pinnedApps.size()));
     m_pinnedApps->setVisible(!pinnedApps.isEmpty());
-    m_pinnedApps->setFixedHeight(qMin<qsizetype>(pinnedApps.size(), 4) * 55 + 2);
+    m_pinnedApps->setFixedHeight(qMin<qsizetype>(pinnedApps.size(), 4)
+                                 * (kPinnedRowHeight + 2 * kPinnedRowSpacing));
     for (const PinnedApp& app : pinnedApps) {
         auto* item = new QListWidgetItem(m_pinnedApps);
         item->setData(Qt::UserRole, app.id);
         const QString kind = PinnedApps::targetType(app) == QLatin1String("folder")
             ? QStringLiteral("磁盘文件夹") : QStringLiteral("程序或脚本");
-        item->setSizeHint(QSize(0, 55));
+        item->setSizeHint(QSize(0, kPinnedRowHeight));
         item->setData(Qt::AccessibleTextRole, app.title);
         QString scope=QStringLiteral("主面板");
         for (const auto& group:hotaruCfg.groups) if (group.id==app.groupId) scope=QStringLiteral("分组：")+group.title;
         const int rows=app.groupId.isEmpty()?hotaruCfg.gridRows:3;
         item->setToolTip(app.targetPath);
-        auto* row = new QWidget(m_pinnedApps);
+        auto* row = new QFrame(m_pinnedApps);
+        row->setObjectName(QStringLiteral("pinnedAppRow"));
         auto* layout = new QHBoxLayout(row);
-        layout->setContentsMargins(12, 4, 12, 4);
+        layout->setContentsMargins(10, 4, 9, 4);
+        layout->setSpacing(8);
         auto* tile = new SettingsIconTile(PinnedApps::targetType(app) == QLatin1String("folder")
                                             ? SettingsGlyph::Folder : SettingsGlyph::Terminal, row);
         layout->addWidget(tile);
@@ -1523,7 +1555,7 @@ void ConfigPage::refreshAppearance()
         auto* status = new QLabel(app.enabled ? QStringLiteral("已启用") : QStringLiteral("已停用"), row);
         status->setObjectName(QStringLiteral("pinStatus"));
         status->setProperty("active", app.enabled);
-        layout->addWidget(status);
+        layout->addWidget(status, 0, Qt::AlignVCenter);
         auto* edit = new QPushButton(QStringLiteral("编辑"), row);
         edit->setObjectName(QStringLiteral("pinEditButton"));
         edit->setAccessibleName(QStringLiteral("编辑 %1").arg(app.title));
@@ -1545,7 +1577,7 @@ void ConfigPage::refreshAppearance()
             action->setAutoDefault(false);
             if (m_controlStyle)
                 action->setStyle(m_controlStyle);
-            layout->addWidget(action);
+            layout->addWidget(action, 0, Qt::AlignVCenter);
         }
         m_pinnedApps->setItemWidget(item, row);
     }

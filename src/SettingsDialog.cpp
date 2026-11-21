@@ -1,5 +1,6 @@
 #include "SettingsDialog.h"
 #include "SettingsControlStyle.h"
+#include "SettingsFrame.h"
 #include "SettingsIcons.h"
 #include "SettingsPalette.h"
 #include <QGuiApplication>
@@ -41,9 +42,7 @@
 #include <QIcon>
 #include <QListWidget>
 #include <QPainter>
-#include <QPainterPath>
 #include <QPixmap>
-#include <QRegion>
 #include <QStackedWidget>
 #include <QTabWidget>
 #include <QTabBar>
@@ -302,7 +301,10 @@ QTabBar#pluginCategoryTabs::tab {
 }
 QTabBar#pluginCategoryTabs::tab:selected { background: @group; color: @text; border-color: @line; }
 QScrollArea#settingsPageScroll, QScrollArea#settingsPageScroll > QWidget#qt_scrollarea_viewport,
-QWidget#aboutPage { background: @window; }
+QWidget#aboutPage, QDialog#hotaruSettings QWidget#settingsNativeDetail,
+QDialog#hotaruSettings QWidget#settingsNativeDetail QScrollArea,
+QDialog#hotaruSettings QWidget#settingsNativeDetail QScrollArea > QWidget#qt_scrollarea_viewport,
+QDialog#hotaruSettings QWidget#lanDetailBody { background: transparent; }
 QWidget#rowsHost { background: transparent; }
 /* 列表分组表头（软件页）：不属于 #row 的盒子，只要一行小字 + 上方的呼吸 */
 QLabel#catHead { color: @muted; font-weight: 600; font-size: 9pt; padding: 6px 2px 0 2px; }
@@ -322,14 +324,11 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
 )QSS";
 
 const char* kSettingsShellQss = R"QSS(
-QDialog#hotaruSettings { background: @window; border: 1px solid @line; border-radius: 17px; }
-QDialog#hotaruSettings[maximized="true"] { border-radius: 0; }
-QFrame#settingsTitleBar { background: @group; border-bottom: 1px solid @line; }
+QDialog#hotaruSettings { background: transparent; }
 QLabel#settingsWindowTitle { color: @text; font-size: 9pt; font-weight: 600; }
 QToolButton[settingsCaptionButton="true"] { background: transparent; border: 1px solid transparent; border-radius: 6px; }
 QToolButton[settingsCaptionButton="true"]:hover { background: @hover; }
 QToolButton[settingsCaptionButton="true"]:focus { border-color: @accent; }
-QFrame#settingsRail { background: @rail; border-right: 1px solid @line; }
 QListWidget#menuList { background: transparent; color: @muted; border: none; outline: none; font-size: 10pt; }
 QListWidget#menuList::item { padding: 0 10px; border-radius: 9px; }
 QListWidget#menuList::item:hover { background: @hover; color: @text; }
@@ -366,6 +365,7 @@ void SettingsDialog::applyThemeQss()
     updateButton("settingsMinimize", SettingsGlyph::Minimize);
     updateButton("settingsMaximize", isMaximized() ? SettingsGlyph::Restore : SettingsGlyph::Maximize);
     updateButton("settingsClose", SettingsGlyph::Close);
+    update();
 }
 
 bool SettingsDialog::event(QEvent* e)
@@ -373,8 +373,6 @@ bool SettingsDialog::event(QEvent* e)
     if (e->type() == QEvent::ThemeChange)
         applyThemeQss();     // 配置页拨完那颗单选，这扇已经开着的窗当场就要变脸
     if (e->type() == QEvent::WindowStateChange) {
-        setProperty("maximized", isMaximized());
-        updateFrameMask();
         if (auto* button = findChild<QToolButton*>(QStringLiteral("settingsMaximize"))) {
             const auto label = isMaximized() ? QStringLiteral("还原") : QStringLiteral("最大化");
             button->setToolTip(label);
@@ -391,9 +389,11 @@ SettingsDialog::SettingsDialog(QWidget* parent)
 {
     setWindowTitle(BuildChannel::displayName() + QStringLiteral(" 设置"));
     setObjectName(QStringLiteral("hotaruSettings"));
+    setAttribute(Qt::WA_TranslucentBackground);
     resize(1140, 790);
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(1, 1, 1, 1);
+    constexpr int edge = SettingsFrame::kBorder;
+    root->setContentsMargins(edge, edge, edge, edge);
     root->setSpacing(0);
     auto* titleBar = new QFrame(this);
     titleBar->setObjectName(QStringLiteral("settingsTitleBar"));
@@ -463,9 +463,9 @@ SettingsDialog::SettingsDialog(QWidget* parent)
     lay->addWidget(m_stack, 1);
     root->addLayout(lay, 1);
     applyThemeQss();
-    updateFrameMask();
 
     connect(m_menu, &QListWidget::currentRowChanged, this, &SettingsDialog::ensurePage);
+    connect(m_stack, &QStackedWidget::currentChanged, this, [this] { update(); });
     m_menu->setCurrentRow(0);
     m_menu->setFocus(Qt::OtherFocusReason);
 
@@ -1144,21 +1144,24 @@ void SettingsDialog::showEvent(QShowEvent* e)
     SetForegroundWindow(h);
 }
 
-void SettingsDialog::updateFrameMask()
+void SettingsDialog::paintEvent(QPaintEvent*)
 {
-    if (isMaximized() || isFullScreen()) {
-        clearMask();
-        return;
+    const auto* title = findChild<QFrame*>(QStringLiteral("settingsTitleBar"), Qt::FindDirectChildrenOnly);
+    const auto* rail = findChild<QFrame*>(QStringLiteral("settingsRail"), Qt::FindDirectChildrenOnly);
+    QRect footer;
+    if (const auto* page = m_stack->currentWidget()) {
+        if (const auto* status = page->findChild<QFrame*>(QStringLiteral("settingsFooter")))
+            footer = QRect(status->mapTo(this, QPoint{}), status->size());
     }
-    QPainterPath shape;
-    shape.addRoundedRect(QRectF(rect()), kFrameRadius, kFrameRadius);
-    setMask(QRegion(shape.toFillPolygon().toPolygon()));
+    QPainter painter(this);
+    SettingsFrame::paint(painter, rect(), isMaximized() || isFullScreen() ? 0 : kFrameRadius,
+                         title->geometry().bottom() + 1, rail->geometry(), footer);
 }
 
 void SettingsDialog::resizeEvent(QResizeEvent* e)
 {
     QDialog::resizeEvent(e);
-    updateFrameMask();
+    update();
 }
 
 bool SettingsDialog::nativeEvent(const QByteArray& eventType, void* message, qintptr* result)
@@ -1183,7 +1186,7 @@ bool SettingsDialog::nativeEvent(const QByteArray& eventType, void* message, qin
     ScreenToClient(msg->hwnd, &native);
     const qreal scale = devicePixelRatioF();
     const QPoint pos(qFloor(native.x / scale), qFloor(native.y / scale));
-    const auto* title = findChild<QFrame*>(QStringLiteral("settingsTitleBar"));
+    const auto* title = findChild<QFrame*>(QStringLiteral("settingsTitleBar"), Qt::FindDirectChildrenOnly);
     const bool overTitle = title && title->geometry().contains(pos);
     if (overTitle && qobject_cast<QToolButton*>(title->childAt(pos - title->pos()))) {
         *result = HTCLIENT;

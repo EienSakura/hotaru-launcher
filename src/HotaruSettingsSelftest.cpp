@@ -22,6 +22,7 @@
 #include <QFocusFrame>
 #include <QFrame>
 #include <QGroupBox>
+#include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -57,6 +58,53 @@
 
 namespace {
 
+bool hasSmoothFrame(const QPixmap& shot)
+{
+    const QImage image = shot.toImage();
+    if (!image.hasAlphaChannel()
+        || image.pixelColor(image.width() / 2, 1).alpha() != 255
+        || image.pixelColor(image.width() / 2, image.height() - 2).alpha() != 255)
+        return false;
+    const int depth = qRound(12 * shot.devicePixelRatio());
+    for (bool right : {false, true}) {
+        for (bool bottom : {false, true}) {
+            const int x = right ? image.width() - 1 : 0;
+            const int y = bottom ? image.height() - 1 : 0;
+            if (image.pixelColor(x, y).alpha() != 0)
+                return false;
+            bool blended = false;
+            for (int dy = 1; dy < depth; ++dy) {
+                for (int dx = 1; dx < depth; ++dx) {
+                    const int alpha = image.pixelColor(x + (right ? -dx : dx), y + (bottom ? -dy : dy)).alpha();
+                    blended |= alpha > 0 && alpha < 255;
+                }
+            }
+            if (!blended)
+                return false;
+        }
+    }
+    return true;
+}
+
+bool hasNativeRoundedFrame(HWND hwnd)
+{
+    RECT bounds{};
+    if (!GetWindowRect(hwnd, &bounds))
+        return false;
+    const int right = bounds.right - bounds.left - 1;
+    const int bottom = bounds.bottom - bounds.top - 1;
+    const HRGN region = CreateRectRgn(0, 0, 0, 0);
+    if (!region)
+        return false;
+    const bool rounded = GetWindowRgn(hwnd, region) == COMPLEXREGION
+        && !PtInRegion(region, 0, 0) && !PtInRegion(region, right, 0)
+        && !PtInRegion(region, 0, bottom) && !PtInRegion(region, right, bottom)
+        && PtInRegion(region, right / 2, 0) && PtInRegion(region, right / 2, bottom)
+        && PtInRegion(region, 0, bottom / 2) && PtInRegion(region, right, bottom / 2);
+    DeleteObject(region);
+    return rounded;
+}
+
 int runSurfaceAudit(const QStringList& args)
 {
     int bad = 0;
@@ -84,6 +132,12 @@ int runSurfaceAudit(const QStringList& args)
     item.gridRow = 0;
     item.gridColumn = 0;
     fixture.pinnedApps.append(item);
+    auto hidden = PinnedApps::fromTarget(QCoreApplication::applicationDirPath());
+    hidden.title = QStringLiteral("开发版目录");
+    hidden.enabled = false;
+    hidden.gridRow = 0;
+    hidden.gridColumn = 1;
+    fixture.pinnedApps.append(hidden);
     check(QStringLiteral("设置截图夹具可写入"), PinnedApps::saveConfig(fixture));
     const bool lanFixture = args.contains(QStringLiteral("--settings-lan-fixture"));
     if (lanFixture)
@@ -172,13 +226,20 @@ int runSurfaceAudit(const QStringList& args)
             const auto capture = [&] {
                 for (auto* top : QApplication::topLevelWidgets()) {
                     auto* dialog = qobject_cast<QDialog*>(top);
-                    if (!dialog || !dialog->isVisible() || dialog->objectName() != dialogName)
+                    if (!dialog || !dialog->isVisible()
+                        || (dialog->objectName() != dialogName && dialog->windowTitle() != dialogName))
                         continue;
                     auto* close = dialog->findChild<QToolButton*>(QStringLiteral("hotaruModalClose"));
                     auto* header = dialog->findChild<QFrame*>(QStringLiteral("hotaruModalHeader"));
                     passed = close && header && dialog->property("hotaruModalDialog").toBool()
-                        && !dialog->mask().contains(QPoint(0, 0))
-                        && dialog->mask().contains(QPoint(dialog->width() / 2, 0)) && shot(dialog, file);
+                        && shot(dialog, file) && hasSmoothFrame(dialog->grab());
+                    if (dialogName == QStringLiteral("卸载插件")) {
+                        auto* box = qobject_cast<QMessageBox*>(dialog);
+                        passed &= box && box->text().contains(QLatin1String(kHotaruLanCoreId))
+                            && box->text().contains(QLatin1String(kHotaruLanClipboardId))
+                            && box->text().contains(QLatin1String(kHotaruLanFilesId))
+                            && box->defaultButton() == box->button(QMessageBox::Cancel);
+                    }
                     if (dialogName == QLatin1String("quickSearchDialog"))
                         captureCombo(dialog, "quickType");
                     if (dialogName == QLatin1String("pluginRepositoryDialog")
@@ -244,6 +305,21 @@ int runSurfaceAudit(const QStringList& args)
                      [&] { click("quickAddButton"); });
         window.openAt(1);
         check(QStringLiteral("插件截图"), shot(&window, QStringLiteral("plugins")));
+        if (lanFixture) {
+            QPushButton* uninstall = nullptr;
+            for (auto* button : window.findChildren<QPushButton*>()) {
+                if (button->text() == QStringLiteral("卸载") && button->isVisible() && button->isEnabled()) {
+                    uninstall = button;
+                    break;
+                }
+            }
+            check(QStringLiteral("可通过插件卡片打开卸载确认"), uninstall);
+            if (uninstall) {
+                captureModal(QStringLiteral("卸载插件"), QStringLiteral("modal-uninstall-plugin"),
+                             [uninstall] { uninstall->click(); });
+                check(QStringLiteral("关闭卸载确认后仍可卸载，操作未提交"), uninstall->isEnabled());
+            }
+        }
         captureModal(QStringLiteral("pluginRepositoryDialog"), QStringLiteral("modal-plugin-repository"),
                      [&] { click("openPluginRepository"); });
         window.openAt(1, 0);
@@ -287,6 +363,32 @@ int runSurfaceAudit(const QStringList& args)
                      [&] { click("hotkeyCaptureButton"); });
         window.openAt(2, 1);
         check(QStringLiteral("外观截图"), shot(&window, QStringLiteral("appearance")));
+        auto* pinned = window.findChild<QListWidget*>(QStringLiteral("pinnedApps"));
+        if (pinned && pinned->count() >= 2) {
+            if (auto* appearance = tabs ? qobject_cast<QScrollArea*>(tabs->currentWidget()) : nullptr)
+                appearance->ensureWidgetVisible(pinned);
+            auto* first = pinned->itemWidget(pinned->item(0));
+            auto* second = pinned->itemWidget(pinned->item(1));
+            pinned->setCurrentRow(0);
+            QKeyEvent down(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+            QCoreApplication::sendEvent(pinned, &down);
+            const bool secondSelected = second && second->property("selected").toBool();
+            QKeyEvent up(QEvent::KeyPress, Qt::Key_Up, Qt::NoModifier);
+            QCoreApplication::sendEvent(pinned, &up);
+            const auto* enabled = first ? first->findChild<QLabel*>(QStringLiteral("pinStatus")) : nullptr;
+            const auto* disabled = second ? second->findChild<QLabel*>(QStringLiteral("pinStatus")) : nullptr;
+            check(QStringLiteral("固定软件选中样式跟随条目，启用和停用铭牌垂直居中"),
+                secondSelected && first->property("selected").toBool() && !second->property("selected").toBool()
+                && enabled && disabled && enabled->property("active").toBool()
+                && !disabled->property("active").toBool()
+                && enabled->height() < first->height()
+                && qAbs(enabled->geometry().center().y() - first->rect().center().y()) <= 1
+                && disabled->height() < second->height()
+                && qAbs(disabled->geometry().center().y() - second->rect().center().y()) <= 1);
+            check(QStringLiteral("固定软件选中态截图"), shot(&window, QStringLiteral("appearance-pinned")));
+        } else {
+            check(QStringLiteral("固定软件测试夹具已显示"), false);
+        }
         captureCombo(&window, "themePackages");
         captureCombo(&window, "pageStart");
         auto* footer = window.findChild<QFrame*>(QStringLiteral("settingsFooter"));
@@ -335,7 +437,7 @@ int runSurfaceAudit(const QStringList& args)
             confirm.buttons().size() == 3 && confirm.defaultButton() == confirm.button(QMessageBox::Yes)
             && confirm.property("hotaruModalDialog").toBool() && shot(&confirm, QStringLiteral("modal-confirm")));
         confirm.close();
-        if (mode == Theme::Mode::Dark) {
+        {
             SearchWindow search;
             if (auto* input = search.findChild<QLineEdit*>(QStringLiteral("input"))) {
                 search.show();
@@ -343,6 +445,47 @@ int runSurfaceAudit(const QStringList& args)
                 search.flushSearch();
                 check(QStringLiteral("搜索结果标题与路径截图"),
                     search.resultCount() > 0 && shot(&search, QStringLiteral("search-result-spacing")));
+                auto* list = search.findChild<QListWidget*>(QStringLiteral("list"));
+                QListWidgetItem* item = nullptr;
+                for (int row = 0; list && row < list->count(); ++row) {
+                    auto* candidate = list->item(row);
+                    const int index = candidate->data(Qt::UserRole).toInt();
+                    if (index >= 0 && search.canPinResult(search.resultAt(index))) {
+                        item = candidate;
+                        break;
+                    }
+                }
+                check(QStringLiteral("搜索结果包含固定与定位操作"), item);
+                if (item) {
+                    list->setCurrentItem(item);
+                    list->scrollToItem(item);
+                    auto* viewport = list->viewport();
+                    const auto row = list->visualItemRect(item);
+                    const QPoint folder(row.right() - 66, row.center().y() - 1);
+                    const QPoint pin(row.right() - 26, folder.y());
+                    const auto pixel = [viewport](const QPoint& position) {
+                        const auto image = viewport->grab();
+                        const auto sample = (position - QPoint(0, 12)) * image.devicePixelRatio();
+                        return image.toImage().pixelColor(sample);
+                    };
+                    const auto hover = [viewport](const QPoint& position) {
+                        QMouseEvent move(QEvent::MouseMove, position, viewport->mapToGlobal(position),
+                            Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+                        QCoreApplication::sendEvent(viewport, &move);
+                    };
+                    const auto idleFolder = pixel(folder);
+                    const auto idlePin = pixel(pin);
+                    hover(folder);
+                    check(QStringLiteral("悬浮定位按钮只显示定位底色"),
+                        pixel(folder) != idleFolder && pixel(pin) == idlePin && shot(&search, QStringLiteral("search-hover-folder")));
+                    hover(pin);
+                    check(QStringLiteral("悬浮固定按钮只显示固定底色"),
+                        pixel(folder) == idleFolder && pixel(pin) != idlePin && shot(&search, QStringLiteral("search-hover-pin")));
+                    QEvent leave(QEvent::Leave);
+                    QCoreApplication::sendEvent(viewport, &leave);
+                    check(QStringLiteral("移开鼠标时两个操作恢复"),
+                        pixel(folder) == idleFolder && pixel(pin) == idlePin);
+                }
             }
         }
     }
@@ -370,7 +513,7 @@ int runChromeAudit(bool windowsBackend)
             ++bad;
     };
     check("设置窗拥有 40 像素标题栏和圆角窗口形状", titleBar && titleBar->height() == 40
-        && !dialog.mask().contains(QPoint(0, 0)) && dialog.mask().contains(dialog.rect().center())
+        && dialog.testAttribute(Qt::WA_TranslucentBackground)
         && dialog.windowFlags().testFlag(Qt::FramelessWindowHint));
     check("最小化按钮没有抢占初始焦点", dialog.focusWidget()
         && dialog.focusWidget()->objectName() != QLatin1String("settingsMinimize"));
@@ -394,9 +537,10 @@ int runChromeAudit(bool windowsBackend)
                 && frame.left == client.x && frame.top == client.y);
     } else if (!windowsBackend && maximize) {
         maximize->click();
-        check("最大化取消圆角蒙版", dialog.isMaximized() && dialog.mask().isEmpty());
+        check("最大化显示直角", dialog.isMaximized()
+            && dialog.grab().toImage().pixelColor(0, 0).alpha() == 255);
         maximize->click();
-        check("还原恢复圆角蒙版", !dialog.isMaximized() && !dialog.mask().isEmpty());
+        check("还原恢复圆角", !dialog.isMaximized() && hasSmoothFrame(dialog.grab()));
     }
     const QString shots = QDir::tempPath() + QStringLiteral("/settings-chrome");
     QDir().mkpath(shots);
@@ -408,29 +552,75 @@ int runChromeAudit(bool windowsBackend)
         QCoreApplication::processEvents();
         const auto shot = dialog.grab();
         check("标题栏和外观页截图可保存", shot.save(shots + "/" + name + ".png"));
+        check("设置窗四个圆角透明且边缘抗锯齿", hasSmoothFrame(shot));
         if (windowsBackend) {
+            const auto checkModalFrame = [&](QDialog& modal, const char* label, const QString& file) {
+                modal.setAttribute(Qt::WA_DontShowOnScreen);
+                modal.ensurePolished();
+                modal.resize(modal.sizeHint().expandedTo(QSize(240, 160)));
+                // 保持 HWND 隐藏，同时检查实际窗口区域和 Qt 绘制。
+                const HWND hwnd = reinterpret_cast<HWND>(modal.winId());
+                QResizeEvent layoutEvent(modal.size(), modal.size());
+                QCoreApplication::sendEvent(&modal, &layoutEvent);
+                const auto* header = modal.findChild<QFrame*>(QStringLiteral("hotaruModalHeader"));
+                RECT bounds{};
+                POINT client{};
+                const auto modalShot = modal.grab();
+                const bool headerFits = header && header->width() == modal.width() - 2;
+                const bool smooth = hasSmoothFrame(modalShot);
+                const bool rounded = hasNativeRoundedFrame(hwnd);
+                const bool aligned = GetWindowRect(hwnd, &bounds) && ClientToScreen(hwnd, &client)
+                    && client.x == bounds.left && client.y == bounds.top;
+                const bool valid = headerFits && !IsWindowVisible(hwnd) && smooth && rounded && aligned;
+                if (!valid)
+                    std::printf("  标题=%d Qt 圆角=%d Windows 圆角=%d 客户区=%d\n", headerFits, smooth, rounded, aligned);
+                check(label, valid);
+                check("Windows 二级窗截图可保存", modalShot.save(shots + "/" + file + "-" + name + ".png"));
+            };
             QMessageBox modal(QMessageBox::Question, QStringLiteral("确认操作"),
                 QStringLiteral("保留当前设置吗？"), QMessageBox::Yes | QMessageBox::No, &dialog);
             modal.setDefaultButton(QMessageBox::No);
-            modal.ensurePolished();
-            modal.resize(modal.sizeHint());
-            const HWND child = reinterpret_cast<HWND>(modal.winId());
-            // 只创建隐藏句柄。手动投递布局事件，让主题同步窗口区域。
-            QResizeEvent layoutEvent(modal.size(), modal.size());
-            QCoreApplication::sendEvent(&modal, &layoutEvent);
-            HRGN region = CreateRectRgn(0, 0, 0, 0);
-            const auto* header = modal.findChild<QFrame*>(QStringLiteral("hotaruModalHeader"));
-            RECT frame{};
-            POINT client{};
-            const int regionType = GetWindowRgn(child, region);
-            const bool nativeFrame = GetWindowRect(child, &frame) && ClientToScreen(child, &client);
-            check("Windows 二级提示使用圆角 HWND 区域和自绘标题，窗口保持隐藏",
-                header && header->width() == modal.width() - 2 && !IsWindowVisible(child)
-                && regionType == COMPLEXREGION
-                && !PtInRegion(region, 0, 0) && PtInRegion(region, modal.width() / 2, 0)
-                && nativeFrame && client.x == frame.left && client.y == frame.top);
-            DeleteObject(region);
-            check("Windows 二级提示截图可保存", modal.grab().save(shots + "/modal-" + name + ".png"));
+            checkModalFrame(modal, "Windows 确认框的原生区域裁去四角", QStringLiteral("modal"));
+            QInputDialog input(&dialog);
+            input.setLabelText(QStringLiteral("请输入名称"));
+            checkModalFrame(input, "Windows 输入框的原生区域裁去四角", QStringLiteral("modal-input"));
+            QDialog custom(&dialog);
+            auto* form = new QVBoxLayout(&custom);
+            form->addWidget(new QLabel(QStringLiteral("弹窗内容"), &custom));
+            Theme::bindModal(&custom, true);
+            checkModalFrame(custom, "Windows 自绘弹窗的原生区域裁去四角", QStringLiteral("modal-custom"));
+            const auto original = custom.size();
+            custom.resize(original + QSize(36, 20));
+            QResizeEvent resized(custom.size(), original);
+            QCoreApplication::sendEvent(&custom, &resized);
+            check("Windows 自绘弹窗缩放后仍保留四个圆角",
+                custom.size() != original && hasNativeRoundedFrame(reinterpret_cast<HWND>(custom.internalWinId())));
+            for (const bool launcher : {false, true}) {
+                QMenu menu(&dialog);
+                menu.setAttribute(Qt::WA_DontShowOnScreen);
+                if (launcher)
+                    Theme::bindLauncherMenu(&menu);
+                else
+                    Theme::bindMenu(&menu);
+                auto* action = menu.addAction(QStringLiteral("打开所在位置"));
+                menu.addSeparator();
+                menu.addAction(QStringLiteral("复制路径"));
+                menu.popup(dialog.mapToGlobal(QPoint(250, 80)));
+                menu.setActiveAction(action);
+                const HWND hwnd = reinterpret_cast<HWND>(menu.winId());
+                const auto row = menu.actionGeometry(action);
+                const QPixmap preview = menu.grab();
+                const QImage image = preview.toImage();
+                const auto scale = preview.devicePixelRatio();
+                const auto corner = image.pixelColor(row.topLeft() * scale);
+                const auto inset = image.pixelColor((row.topLeft() + QPoint(7, 5)) * scale);
+                const auto accent = launcher ? Theme::launcherColor("accent") : Theme::color("accent");
+                check(launcher ? "启动器右键菜单外缘和选中项都有圆角" : "标准菜单外缘和选中项都有圆角",
+                    !IsWindowVisible(hwnd) && hasNativeRoundedFrame(hwnd) && hasSmoothFrame(preview)
+                    && corner != accent && inset == accent);
+                check("Windows 菜单截图可保存", preview.save(shots + (launcher ? "/launcher-menu-" : "/base-menu-") + name + ".png"));
+                menu.hide();
+            }
         }
         if (mode == Theme::Mode::Dark && combo && !shot.isNull()) {
             const auto img = shot.toImage();

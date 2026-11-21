@@ -4,6 +4,7 @@
 #include "Archives.h"
 #include "PinnedApps.h"
 #include "SettingsControlStyle.h"
+#include "SettingsFrame.h"
 #include "SettingsIcons.h"
 #include "SettingsPalette.h"
 #include "Utils.h"
@@ -19,9 +20,8 @@
 #include <QLabel>
 #include <QLayout>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMouseEvent>
-#include <QPainter>
-#include <QPainterPath>
 #include <QPushButton>
 #include <QSizeGrip>
 #include <QToolButton>
@@ -31,6 +31,7 @@
 #include <QFile>
 #include <QPalette>
 #include <QRegularExpression>
+#include <QScopedValueRollback>
 #include <QSettings>
 #include <QWidget>
 #include <QPair>
@@ -57,11 +58,12 @@ struct Role { const char* name; const char* dark; const char* light; };
 
 // 弹层那两份 QSS 只在这里存一份：`menuStyle()`/`tipStyle()` 是"当场算一次"，
 // `bindMenu()`/`applyToApp()` 走的是同一份 token 串，所以切模式时挂过的那批会跟着重挂。
+constexpr int kMenuRadius = 8;
 const char* const kMenuQss =
     "QMenu { background: @field; border: 1px solid @border; border-radius: 8px;"
     " padding: 4px; color: @text; font-size: 10pt; }"
-    "QMenu::item { padding: 6px 20px 6px 12px; border-radius: 6px; }"
-    "QMenu::item:selected { background: @accent; color: @onAccent; }"
+    "QMenu::item { padding: 5px 19px 5px 11px; border: 1px solid transparent; border-radius: 6px; }"
+    "QMenu::item:selected { background: @accent; border-color: @accent; color: @onAccent; }"
     "QMenu::separator { height: 1px; background: @border; margin: 4px 6px; }";
 
 const char* const kTipQss =
@@ -96,11 +98,31 @@ QListWidget { background: @group; color: @text; border: 1px solid @line; border-
 QListWidget::item { padding: 5px 8px; border-radius: 6px; }
 QListWidget::item:selected { color: @text; background: @selBg; }
 QPlainTextEdit#installLogOutput { font-family: Consolas, monospace; }
-QDialog[hotaruModalDialog="true"] { border: 1px solid @line; border-radius: 14px; }
 QLabel#hotaruModalTitle { font-size: 13pt; font-weight: 600; }
 QToolButton#hotaruModalClose { background: transparent; border: 1px solid transparent; border-radius: 6px; }
 QToolButton#hotaruModalClose:hover { background: @hover; }
 )QSS";
+
+constexpr int kModalHeaderHeight = 44;
+constexpr int kModalRadius = 14;
+
+class ModalFrame final : public QWidget
+{
+public:
+    explicit ModalFrame(QDialog* dialog) : QWidget(dialog)
+    {
+        setObjectName(QStringLiteral("hotaruModalFrame"));
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        lower();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        SettingsFrame::paint(painter, rect(), kModalRadius, kModalHeaderHeight + SettingsFrame::kBorder);
+    }
+};
 
 class ModalHeader final : public QFrame
 {
@@ -108,17 +130,6 @@ public:
     using QFrame::QFrame;
 
 protected:
-    void paintEvent(QPaintEvent*) override
-    {
-        const auto colors = SettingsPalette::current();
-        QPainter painter(this);
-        QPainterPath shape;
-        shape.addRoundedRect(QRectF(0, 0, width(), height() + 13), 13, 13);
-        painter.setRenderHint(QPainter::Antialiasing);
-        painter.fillPath(shape, QColor(colors.group));
-        painter.fillRect(0, height() - 1, width(), 1, QColor(colors.line));
-    }
-
     void mousePressEvent(QMouseEvent* event) override
     {
         if (event->button() == Qt::LeftButton && window()->windowHandle()
@@ -129,8 +140,6 @@ protected:
         QFrame::mousePressEvent(event);
     }
 };
-
-constexpr int kModalHeaderHeight = 44;
 
 ModalHeader* createModalHeader(QDialog* dialog)
 {
@@ -158,8 +167,10 @@ ModalHeader* createModalHeader(QDialog* dialog)
 void enableModalFrame(QDialog* dialog)
 {
     dialog->setProperty("hotaruModalDialog", true);
-    dialog->setAttribute(Qt::WA_StyledBackground);
+    // 透明顶层交由 ModalFrame 绘制，弹窗样式表继续给 Qt 控件提供实体调色板。
+    dialog->setAttribute(Qt::WA_TranslucentBackground);
     dialog->setWindowFlag(Qt::FramelessWindowHint);
+    new ModalFrame(dialog);
     auto* style = new SettingsControlStyle(dialog);
     style->setObjectName(QStringLiteral("hotaruModalControlStyle"));
     style->setAnimationsEnabled(false);
@@ -184,22 +195,44 @@ void bindStandardModal(QDialog* dialog)
     QObject::connect(close, &QToolButton::clicked, dialog, &QDialog::close);
 }
 
+void clipNativeRoundedCorners(QWidget* widget, int radius)
+{
+    // SetWindowRgn 会同步发出窗口位置消息，避免重入 Qt 几何更新。
+    static thread_local bool applyingRegion = false;
+    if (applyingRegion || QGuiApplication::platformName() != QLatin1String("windows"))
+        return;
+    const auto hwnd = reinterpret_cast<HWND>(widget->internalWinId());
+    RECT bounds{};
+    if (!hwnd || !GetWindowRect(hwnd, &bounds))
+        return;
+    // 用原生设备像素限制窗口的绘制区域，给 Qt 绘制的抗锯齿边缘留一个像素。
+    const int diameter = qRound(2 * radius * widget->devicePixelRatioF());
+    const HRGN region = CreateRoundRectRgn(-1, -1, bounds.right - bounds.left + 1,
+                                          bounds.bottom - bounds.top + 1, diameter, diameter);
+    const QScopedValueRollback guard(applyingRegion, true);
+    if (region && !SetWindowRgn(hwnd, region, IsWindowVisible(hwnd)))
+        DeleteObject(region);
+}
+
 void updateDialogFrame(QWidget* dialog)
 {
     const auto colors = SettingsPalette::current();
     if (dialog->property("hotaruModalDialog").toBool()) {
-        QPainterPath shape;
-        shape.addRoundedRect(QRectF(dialog->rect()), 14, 14);
-        dialog->setMask(QRegion(shape.toFillPolygon().toPolygon()));
+        if (auto* frame = dialog->findChild<QWidget*>(QStringLiteral("hotaruModalFrame"))) {
+            frame->setGeometry(dialog->rect());
+            frame->update();
+        }
         if (auto* header = dialog->findChild<QFrame*>(QStringLiteral("hotaruModalHeader"))) {
             if (dialog->property("hotaruStandardModal").toBool()) {
-                header->setGeometry(1, 1, dialog->width() - 2, kModalHeaderHeight);
+                constexpr int edge = SettingsFrame::kBorder;
+                header->setGeometry(edge, edge, dialog->width() - 2 * edge, kModalHeaderHeight);
                 header->raise();
             }
             header->update();
             if (auto* close = header->findChild<QToolButton*>(QStringLiteral("hotaruModalClose")))
                 close->setIcon(settingsIcon(SettingsGlyph::Close, QColor(colors.muted)));
         }
+        clipNativeRoundedCorners(dialog, kModalRadius);
         return;
     }
     if (QGuiApplication::platformName() != QLatin1String("windows")
@@ -228,7 +261,8 @@ protected:
     bool eventFilter(QObject* watched, QEvent* event) override
     {
         const auto type = event->type();
-        if (type != QEvent::Polish && type != QEvent::ThemeChange && type != QEvent::Show && type != QEvent::Resize)
+        const bool frameChanged = type == QEvent::Resize || type == QEvent::DevicePixelRatioChange;
+        if (type != QEvent::Polish && type != QEvent::ThemeChange && type != QEvent::Show && !frameChanged)
             return false;
         auto* dialog = qobject_cast<QDialog*>(watched);
         if (!dialog)
@@ -245,8 +279,28 @@ protected:
             bindDialog(dialog);
         }
         if (type == QEvent::Show || type == QEvent::ThemeChange
-            || (type == QEvent::Resize && dialog->property("hotaruModalDialog").toBool()))
+            || (frameChanged && dialog->property("hotaruModalDialog").toBool()))
             updateDialogFrame(dialog);
+        return false;
+    }
+};
+
+class MenuFrame final : public QObject
+{
+public:
+    explicit MenuFrame(QMenu* menu) : QObject(menu)
+    {
+        menu->setAttribute(Qt::WA_TranslucentBackground);
+        menu->setWindowFlag(Qt::FramelessWindowHint);
+        menu->installEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        const auto type = event->type();
+        if (type == QEvent::Show || type == QEvent::Resize || type == QEvent::DevicePixelRatioChange)
+            clipNativeRoundedCorners(static_cast<QMenu*>(watched), kMenuRadius);
         return false;
     }
 };
@@ -755,6 +809,8 @@ void bind(QWidget* w, const char* qssWithTokens)
 
 void bindMenu(QWidget* menu)
 {
+    if (auto* popup = qobject_cast<QMenu*>(menu))
+        new MenuFrame(popup);
     bind(menu, kMenuQss);
 }
 
@@ -828,7 +884,8 @@ void bindModal(QDialog* dialog, bool resizable)
     auto* body = new QWidget;
     body->setLayout(dialog->layout());
     auto* root = new QVBoxLayout(dialog);
-    root->setContentsMargins(1, 1, 1, 1);
+    constexpr int edge = SettingsFrame::kBorder;
+    root->setContentsMargins(edge, edge, edge, edge);
     root->setSpacing(0);
     auto* header = createModalHeader(dialog);
     auto* close = header->findChild<QToolButton*>(QStringLiteral("hotaruModalClose"));
@@ -850,6 +907,8 @@ void bindLauncher(QWidget* w, const char* qssWithTokens)
 
 void bindLauncherMenu(QWidget* menu)
 {
+    if (auto* popup = qobject_cast<QMenu*>(menu))
+        new MenuFrame(popup);
     const auto qss = QByteArray(kMenuQss) + "QMenu::item:disabled { color: @muted; }";
     bindLauncher(menu, qss.constData());
 }

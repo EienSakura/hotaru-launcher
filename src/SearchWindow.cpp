@@ -183,7 +183,23 @@ QColor colorForKind(const QString& key)
 
 class ResultDelegate : public QStyledItemDelegate {
 public:
-    explicit ResultDelegate(SearchWindow* w) : QStyledItemDelegate(w), m_w(w) {}
+    explicit ResultDelegate(SearchWindow* w, QListWidget* view)
+        : QStyledItemDelegate(view), m_w(w), m_view(view) {}
+
+    void setActionHover(const QModelIndex& index = {}, bool pin = false, const QString& hint = {})
+    {
+        m_view->viewport()->setToolTip(hint);
+        if (m_hoverIndex == index && m_hoverPin == pin)
+            return;
+        const QModelIndex previous = m_hoverIndex;
+        m_hoverIndex = index;
+        m_hoverPin = pin;
+        m_view->viewport()->setCursor(index.isValid() ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        if (previous.isValid())
+            m_view->update(previous);
+        if (index.isValid() && index != previous)
+            m_view->update(index);
+    }
 
     void paint(QPainter* p, const QStyleOptionViewItem& opt,
                const QModelIndex& index) const override
@@ -214,13 +230,22 @@ public:
             p->fillPath(path, Theme::launcherColor("rowSel"));
         }
 
-        if (actionWidth && (opt.state & (QStyle::State_MouseOver|QStyle::State_Selected))) {
-            const QRect folder=actionRect(opt.rect,false);
-            drawGlyph(*p,QRectF(folder.center().x()-9,folder.center().y()-9,18,18),ActionGlyph::Folder);
+        const bool actionHovered = index == m_hoverIndex;
+        if (actionWidth && (actionHovered || (opt.state & (QStyle::State_MouseOver | QStyle::State_Selected)))) {
+            const auto drawAction = [&](bool pin, ActionGlyph glyph) {
+                const auto button = actionRect(opt.rect, pin);
+                if (actionHovered && pin == m_hoverPin) {
+                    auto background = Theme::launcherColor("text");
+                    background.setAlpha(38);
+                    QPainterPath shape;
+                    shape.addRoundedRect(button.adjusted(2, 2, -2, -2), 8, 8);
+                    p->fillPath(shape, background);
+                }
+                drawGlyph(*p, QRectF(button.center().x() - 9, button.center().y() - 9, 18, 18), glyph);
+            };
+            drawAction(false, ActionGlyph::Folder);
             if (m_w->canPinResult(r)) {
-                const auto pin=actionRect(opt.rect,true);
-                drawGlyph(*p,QRectF(pin.center().x()-9,pin.center().y()-9,18,18),
-                    PinnedApps::isPinned(m_w->resultPinnedApp(r))?ActionGlyph::Check:ActionGlyph::Pin);
+                drawAction(true, PinnedApps::isPinned(m_w->resultPinnedApp(r)) ? ActionGlyph::Check : ActionGlyph::Pin);
             }
         }
 
@@ -314,6 +339,9 @@ public:
 
 private:
     SearchWindow* m_w;
+    QListWidget* m_view;
+    QPersistentModelIndex m_hoverIndex;
+    bool m_hoverPin = false;
 };
 
 // 全角→半角：中文输入法在"全角"下打出来的是 ＱＱ（U+FF31），和索引里 ASCII 的 "qq"
@@ -452,7 +480,11 @@ void SearchWindow::buildUi()
     inputLay->addWidget(m_input, 1);
     m_list = new QListWidget(this);
     m_list->setObjectName(QStringLiteral("list"));
-    m_list->setItemDelegate(new ResultDelegate(this));
+    auto* results = new ResultDelegate(this, m_list);
+    m_list->setItemDelegate(results);
+    connect(m_list->verticalScrollBar(), &QScrollBar::valueChanged, results, [results] {
+        results->setActionHover();
+    });
     m_list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_list->setSelectionMode(QAbstractItemView::SingleSelection);
     m_list->setMouseTracking(true);
@@ -1512,6 +1544,8 @@ bool SearchWindow::eventFilter(QObject* obj, QEvent* e)
             }
         }
     }
+    if (m_list && obj == m_list->viewport() && (e->type() == QEvent::Leave || e->type() == QEvent::Hide))
+        static_cast<ResultDelegate*>(m_list->itemDelegate())->setActionHover();
     if (m_list && obj==m_list->viewport() && (e->type()==QEvent::MouseButtonPress || e->type()==QEvent::MouseButtonRelease
         || e->type()==QEvent::MouseButtonDblClick || e->type()==QEvent::MouseMove)) {
         auto* mouse=static_cast<QMouseEvent*>(e);
@@ -1526,9 +1560,10 @@ bool SearchWindow::eventFilter(QObject* obj, QEvent* e)
             }
         }
         if (e->type()==QEvent::MouseMove) {
-            m_list->viewport()->setCursor(hit>=0?Qt::PointingHandCursor:Qt::ArrowCursor);
-            m_list->viewport()->setToolTip(hit<0?QString():!pin?QStringLiteral("打开所在位置"):
-                PinnedApps::isPinned(resultPinnedApp(m_results[hit]))?QStringLiteral("已固定"):QStringLiteral("固定到面板"));
+            const QString hint = hit<0?QString():!pin?QStringLiteral("打开所在位置"):
+                PinnedApps::isPinned(resultPinnedApp(m_results[hit]))?QStringLiteral("已固定"):QStringLiteral("固定到面板");
+            static_cast<ResultDelegate*>(m_list->itemDelegate())->setActionHover(
+                hit >= 0 ? m_list->model()->index(m_list->row(item), 0) : QModelIndex(), hit >= 0 && pin, hint);
         } else if (mouse->button()==Qt::LeftButton) {
             if (e->type()==QEvent::MouseButtonPress) {
                 m_list->setProperty("actionPress",hit);m_list->setProperty("actionPin",pin);
@@ -1675,6 +1710,7 @@ void SearchWindow::rebuildList()
 {
     if (m_homeScroll)
         m_homeScroll->setVisible(false);
+    static_cast<ResultDelegate*>(m_list->itemDelegate())->setActionHover();
     m_list->clear();
     int firstActionable = -1;
     for (int i = 0; i < m_results.size(); ++i) {

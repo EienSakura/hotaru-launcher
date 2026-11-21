@@ -2533,6 +2533,11 @@ int main(int argc, char* argv[])
               QStringLiteral("https://github.com/EienSakura/hotaru-launcher"));
         auto* repo = page.findChild<QPushButton*>(QStringLiteral("openRepository"));
         has("仓库按钮可用且布局包含它", repo && repo->isEnabled() && laidOut.contains(repo));
+        check("主题包固定从 v1.0.0 附件区下载", AboutPage::themePackagesPageUrl(),
+              QStringLiteral("https://github.com/EienSakura/hotaru-launcher/releases/tag/v1.0.0#assets"));
+        auto* themes = page.findChild<QPushButton*>(QStringLiteral("openThemePackages"));
+        has("主题包按钮可用且位于布局中", themes && themes->isEnabled() && laidOut.contains(themes)
+            && themes->toolTip() == AboutPage::themePackagesPageUrl());
         for (const char* objName : {"checkUpdate", "downloadUpdate", "installUpdate"}) {
             auto* button = page.findChild<QPushButton*>(QString::fromLatin1(objName));
             has("未验证的在线升级操作隐藏且禁用", button && button->isHidden() && !button->isEnabled());

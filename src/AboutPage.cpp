@@ -124,11 +124,12 @@ AboutPage::AboutPage(QWidget* parent)
     m_page = new QPushButton(QStringLiteral("版本发布  ↗"), hero);
     m_page->setObjectName(QStringLiteral("openReleases"));
     m_page->setCursor(Qt::PointingHandCursor);
+    const char* linkButtonStyle =
+        "QPushButton { background: @button; color: @text; border: 1px solid @borderHi;"
+        "border-radius: 8px; padding: 6px 12px; }"
+        "QPushButton:hover, QPushButton:focus { background: @hover; border-color: @accent; }";
     for (auto* button : {repository, m_page}) {
-        Theme::bindSettings(button,
-            "QPushButton { background: @button; color: @text; border: 1px solid @borderHi;"
-            "border-radius: 8px; padding: 6px 12px; }"
-            "QPushButton:hover { background: @hover; border-color: @accent; }");
+        Theme::bindSettings(button, linkButtonStyle);
         links->addWidget(button);
     }
     heroLayout->addLayout(links);
@@ -168,17 +169,31 @@ AboutPage::AboutPage(QWidget* parent)
     detailsLayout->addLayout(form);
     lay->addWidget(details);
 
-    auto* licenseSection = new QLabel(QStringLiteral("许可证"), this);
-    licenseSection->setObjectName(QStringLiteral("settingsRowTitle"));
-    lay->addWidget(licenseSection);
-    auto* license = card();
-    auto* licenseRow = new QHBoxLayout(license);
-    licenseRow->setContentsMargins(15, 9, 15, 9);
-    licenseRow->setSpacing(11);
-    licenseRow->addWidget(new SettingsIconTile(SettingsGlyph::Info, license));
-    auto* licenseText = new QLabel(QStringLiteral("Apache-2.0 · 保留上游 ltool 署名"), license);
-    licenseRow->addWidget(licenseText, 1);
-    lay->addWidget(license);
+    auto* themes = card();
+    auto* themeRow = new QHBoxLayout(themes);
+    themeRow->setContentsMargins(15, 11, 15, 11);
+    themeRow->setSpacing(11);
+    themeRow->addWidget(new SettingsIconTile(SettingsGlyph::Palette, themes));
+    auto* themeCopy = new QVBoxLayout;
+    themeCopy->setSpacing(3);
+    auto* themeTitle = new QLabel(QStringLiteral("主题包"), themes);
+    themeTitle->setObjectName(QStringLiteral("settingsRowTitle"));
+    themeCopy->addWidget(themeTitle);
+    auto* themeHint = new QLabel(QStringLiteral("下载后，在「配置 → 外观」点击「导入 ZIP…」安装。"), themes);
+    themeHint->setObjectName(QStringLiteral("muted"));
+    themeHint->setWordWrap(true);
+    themeCopy->addWidget(themeHint);
+    themeRow->addLayout(themeCopy, 1);
+    auto* themeLink = new QPushButton(QStringLiteral("下载主题包  ↗"), themes);
+    themeLink->setObjectName(QStringLiteral("openThemePackages"));
+    themeLink->setToolTip(themePackagesPageUrl());
+    themeLink->setCursor(Qt::PointingHandCursor);
+    Theme::bindSettings(themeLink, linkButtonStyle);
+    connect(themeLink, &QPushButton::clicked, this, [] {
+        QDesktopServices::openUrl(QUrl(themePackagesPageUrl()));
+    });
+    themeRow->addWidget(themeLink);
+    lay->addWidget(themes);
 
     m_status = new QLabel(QStringLiteral("暂未启用应用内更新，可前往仓库查看版本发布。"), this);
     m_status->setObjectName(QStringLiteral("updateStatus"));
@@ -243,6 +258,11 @@ QString AboutPage::repositoryUrl()
 {
     return QStringLiteral("https://github.com/%1/%2")
         .arg(QLatin1String(kRepoOwner), QLatin1String(kRepoName));
+}
+
+QString AboutPage::themePackagesPageUrl()
+{
+    return repositoryUrl() + QStringLiteral("/releases/tag/v1.0.0#assets");
 }
 
 QString AboutPage::currentVersion()
