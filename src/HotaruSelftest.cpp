@@ -6,6 +6,7 @@
 #include "PluginStore.h"
 #include "SearchWindow.h"
 #include "SettingsDialog.h"
+#include "SettingsPalette.h"
 #include "LauncherTheme.h"
 #include "Utils.h"
 #include "platform/FileMeta.h"
@@ -314,8 +315,9 @@ int runHotaruSelftest(QApplication& app, bool preview, const QString& localPacka
             check("提示样式不污染应用基础主题",app.palette()==basePalette && app.styleSheet()==baseQss);
             Theme::setMode(mode==Theme::Mode::Light?Theme::Mode::Dark:Theme::Mode::Light);
             message.show();spin(30);
-            check("已创建提示框切换基础模式后同步刷新",message.palette().color(QPalette::WindowText)==Theme::color("text")
-                && message.palette().color(QPalette::Window)==Theme::color("window"));
+            const auto colors = SettingsPalette::current();
+            check("已创建提示框切换基础模式后同步刷新",message.palette().color(QPalette::WindowText)==QColor(colors.text)
+                && message.palette().color(QPalette::Window)==QColor(colors.window));
             message.hide();
         }
         Theme::setMode(initialMode);Theme::activatePackage(initialPackage,&error);
@@ -405,6 +407,11 @@ int runHotaruSelftest(QApplication& app, bool preview, const QString& localPacka
                 auto* dialog=qobject_cast<QDialog*>(widget);
                 if (!dialog || dialog->objectName()!=QStringLiteral("renameDialog") || !dialog->isVisible())
                     continue;
+                if (preview) {
+                    const QString shots = QDir::tempPath() + QStringLiteral("/hotaru-previews");
+                    QDir().mkpath(shots);
+                    dialog->grab().save(shots + QStringLiteral("/settings-modal-panel-group.png"));
+                }
                 for (auto* button:dialog->findChildren<QPushButton*>())
                     if (button->text()==QStringLiteral("取消")) {button->click();return;}
             }
