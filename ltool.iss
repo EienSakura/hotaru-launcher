@@ -3,7 +3,7 @@
 ; 产物: installer\Hotaru-{#MyAppVersion}-setup.exe（按用户安装到 %LOCALAPPDATA%\Programs\Hotaru，无需管理员）
 
 #define MyAppName "Hotaru"
-#define MyAppVersion "1.0.2"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Hotaru"
 #define MyAppExeName "Hotaru.exe"
 

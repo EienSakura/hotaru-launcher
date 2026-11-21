@@ -4,7 +4,7 @@
 
 ## 技术栈与模块
 
-当前开发目标为 Windows x64，使用 C++20、Qt 6.10.2、CMake 3.24及以上版本和Visual Studio 2022。Qt、libarchive和bit7z通过 `vcpkg.json` 清单管理；版本信息从 `ltool.iss` 读取，当前发布版本为 `1.0.2`。
+当前开发目标为 Windows x64，使用 C++20、Qt 6.10.2、CMake 3.24 及以上版本和 Visual Studio 2022。Qt、libarchive 和 bit7z 通过 `vcpkg.json` 清单管理。当前源码版本为 `1.1.0`，版本信息从 `ltool.iss` 读取。
 
 | 模块 | 职责 |
 | --- | --- |
@@ -130,7 +130,7 @@ cmake --build build --config Release --target genicon
 ./build/Release/genicon.exe resources/branding/hotaru-icon.png .
 ```
 
-工具会为 Qt 使用的四个 PNG、README 的 256 像素 PNG，以及程序和安装器共用的 `resources/ltool.ico` 生成透明圆角。生成后重新构建 `ltool`。
+工具会生成四个 Qt PNG、文档用的 256 像素 PNG，以及程序和安装器共用的 `resources/ltool.ico`。派生图标均使用透明圆角，README 引用 128 像素 PNG。生成后重新构建 `ltool`。
 
 ## 工具插件
 
@@ -224,4 +224,4 @@ CI 从 `tools/upstream-base.txt` 下载固定上游提交，仅用于插件版�
 
 ## 官方插件仓库
 
-仓库目录、发布、验签和本地导入说明见 [Hotaru 插件仓库](plugin-repository.md)。正式版发布后可运行 `python tools/postrelease_check.py --tag v1.0.2` 核对公开安装包摘要。
+仓库目录、发布、验签和本地导入说明见 [Hotaru 插件仓库](plugin-repository.md)。正式版发布后可运行 `python tools/postrelease_check.py --tag v1.1.0` 核对公开安装包摘要。
