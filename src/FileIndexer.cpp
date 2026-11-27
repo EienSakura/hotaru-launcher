@@ -32,46 +32,125 @@
 
 namespace {
 
-constexpr int kFileMatchLevels = 5;
+constexpr int kFileMatchLevels = 6;
 constexpr int kFileKindLevels = 3;
 constexpr int kFileBucketCount = kFileMatchLevels * kFileKindLevels;
 
-int fileNameMatchLevel(const QString& name, const QString& query)
+struct FileQuery {
+    QStringList words;
+    QStringList paths;
+    QStringList extensions;
+    QString exact;
+    QString literalName;
+    QByteArray probe;
+    bool probePath = false;
+    bool valid = true;
+
+    explicit FileQuery(const QString& input)
+    {
+        QString token;
+        bool quoted = false;
+        for (const QChar ch : input) {
+            if (ch == '"') {
+                quoted = !quoted;
+            } else if (ch.isSpace() && !quoted) {
+                add(token);
+                token.clear();
+            } else {
+                token += ch;
+            }
+        }
+        add(token);
+        valid &= !words.isEmpty() || !paths.isEmpty() || !extensions.isEmpty() || !exact.isEmpty();
+        literalName = words.join(' ');
+        QString candidate = exact;
+        for (const auto& word : words)
+            if (word.size() > candidate.size())
+                candidate = word;
+        if (candidate.isEmpty() && !paths.isEmpty()) {
+            candidate = paths.first();
+            probePath = true;
+        }
+        if (candidate.isEmpty() && extensions.size() == 1)
+            candidate = '.' + extensions.first();
+        probe = candidate.toUtf8();
+    }
+
+    void add(const QString& token)
+    {
+        if (token.isEmpty())
+            return;
+        QString term = token.toCaseFolded();
+        if (term.startsWith("ext:")) {
+            term.remove(0, 4);
+            if (term.startsWith('.'))
+                term.remove(0, 1);
+            valid &= !term.isEmpty();
+            extensions << term;
+        } else if (term.startsWith("name:")) {
+            term.remove(0, 5);
+            valid &= !term.isEmpty() && (exact.isEmpty() || exact == term);
+            exact = term;
+        } else if (term.startsWith("path:") || term.contains('/') || term.contains('\\')
+                   || (term.size() == 2 && term[0].isLetter() && term[1] == ':')) {
+            if (term.startsWith("path:"))
+                term.remove(0, 5);
+            valid &= !term.isEmpty();
+            paths << QDir::fromNativeSeparators(term);
+        } else {
+            words << term;
+        }
+    }
+};
+
+bool startsWord(QStringView stem, QStringView query)
 {
-    const QString full = name.toLower();
-    const QString q = query.toLower();
-    const QString stem = QFileInfo(name).completeBaseName().toLower();
-    if (full == q || stem == q)
-        return 0;
-    if (stem.startsWith(q) || full.startsWith(q))
-        return 1;
-    const QStringList words = stem.split(QRegularExpression(QStringLiteral("[\\s\\-_\\.]+")), Qt::SkipEmptyParts);
-    for (const QString& word : words)
-        if (word.startsWith(q))
-            return 2;
-    if (stem.contains(q))
-        return 3;
-    if (full.contains(q))
-        return 4;
-    return -1;
+    for (qsizetype i = 1; i < stem.size(); ++i) {
+        const QChar previous = stem[i - 1];
+        if ((previous.isSpace() || previous == '-' || previous == '_' || previous == '.')
+            && stem.sliced(i).startsWith(query))
+            return true;
+    }
+    return false;
 }
 
-int fileKindLevel(const QString& name, bool isDir)
+int fileBucket(const QString& name, const QString& path, const FileQuery& query, bool isDir)
 {
-    if (isDir)
-        return 2;
-    static const QStringList executableSuffixes = {
-        QStringLiteral("exe"), QStringLiteral("lnk"),
-        QStringLiteral("bat"), QStringLiteral("cmd")
-    };
-    return executableSuffixes.contains(QFileInfo(name).suffix().toLower()) ? 0 : 1;
-}
+    const QString folded = name.toCaseFolded();
+    if (!query.exact.isEmpty() && folded != query.exact)
+        return -1;
+    for (const auto& word : query.words)
+        if (!folded.contains(word))
+            return -1;
+    if (!query.paths.isEmpty()) {
+        const auto foldedPath = path.toCaseFolded();
+        for (const auto& part : query.paths)
+            if (!foldedPath.contains(part))
+                return -1;
+    }
 
-int fileBucket(const QString& name, const QString& query, bool isDir)
-{
-    const int match = fileNameMatchLevel(name, query);
-    // 应用/脚本优先于普通文件，普通文件优先于文件夹；同一类型内再比较名称相关度。
-    return match < 0 ? -1 : fileKindLevel(name, isDir) * kFileMatchLevels + match;
+    const qsizetype dot = folded.lastIndexOf('.');
+    const auto stem = QStringView(folded).first(dot > 0 && !isDir ? dot : folded.size());
+    const auto suffix = QStringView(folded).sliced(dot + 1);
+    if (!query.extensions.isEmpty() && (dot <= 0 || isDir
+        || std::none_of(query.extensions.cbegin(), query.extensions.cend(),
+            [&](const QString& ext) { return suffix == ext; })))
+        return -1;
+
+    int level = 0;
+    if (query.exact.isEmpty() && !query.words.isEmpty() && folded != query.literalName) {
+        level = 1;
+        if (stem != query.literalName) {
+            for (const auto& word : query.words) {
+                const int score = folded.startsWith(word) ? 2 : startsWord(stem, word) ? 3
+                    : stem.contains(word) ? 4 : 5;
+                level = qMax(level, score);
+            }
+        }
+    }
+    const bool executable = dot > 0 && (suffix == u"exe" || suffix == u"lnk" || suffix == u"cmd" || suffix == u"bat");
+    const int kind = isDir ? 2 : executable ? 0 : 1;
+    return level * kFileKindLevels + kind;
 }
 
 // 快索引 + 深索引共用的跳过名单（目录名，忽略大小写）
@@ -967,21 +1046,8 @@ void FileIndexer::applyUsnDelete(quint64 frn)
 }
 
 // ---------- 搜索 ----------
-//
-// 老写法是"整表扫 + 每个命中都 fromUtf8 造一条整路径 QString + 收完再排序去重"：
-// 272 万条下一次查询 540~680ms，而绝大多数命中根本活不到前 20 名（输 "no" 时几百万
-// 个命中，每个都白造一个 QString）。这里保留有界并行扫描，同时把名称主体和目标类型纳入排序。
-//   ① 有界分桶：排序键是 (文件类型, 名称相关度, 来源, 名字长度, 路径)，类型×分数一共 15 个桶，每桶只留
-//      最好的 2×limit 条。为什么 2×limit 够：去重最多再吃掉 limit 条（同一个路径会同时
-//      出现在快索引和深索引里，快索引排前面，深索引那份被丢），所以真正要发出去的
-//      深索引条目一定在深索引前 2×limit 名里；而"全局某桶前 K 名"必然落在"各段同桶
-//      前 K 名"的并集里，所以并行分段各自截断再并起来也等价。
-//   ② nameStart 是 UTF-8 字节偏移。先从字节池截取文件名，再用解码后的长度排序。
-//      会偏长 —— 那是老行为，这里照抄，不许顺手修），路径按 UTF-8 字节序比：UTF-8 的
-//      字节序就是码点序，码点序就是 BMP 字符的 UTF-16 序。只有两边名字长度相同且任一
-//      条含 4 字节序列（emoji 那类，UTF-16 里是代理对，会和码点序错开）才退回 QString 比。
-//   ③ 首字节 memchr 跳：老写法在每个位置都把整串 needle 比一遍。
-//   ④ 分段并行：读锁是共享的，主线程持一次，工作线程只碰只读数据。
+// 对深索引平行扫描，按名称相关度与文件类型保留每个分段的有界候选。
+// 只对可能命中的项解码，合并时使用路径去重和固定排序。
 namespace {
 
 struct DeepCand {
@@ -1060,7 +1126,6 @@ void pushQuick(QVector<const FileEntry*>& v, const FileEntry& e, int cap)
 }
 
 // 在 [hay,hayLen) 里找 ne（ASCII 大小写无关、其余字节按原样比），返回首次下标。
-// 和老写法那个逐位置比整串的 indexOfCI 判定完全一样，只是首字节改用 memchr 跳。
 int findCi(const char* hay, int hayLen, const char* ne, int neLen)
 {
     if (neLen == 0)
@@ -1098,6 +1163,14 @@ int findCi(const char* hay, int hayLen, const char* ne, int neLen)
     return -1;
 }
 
+bool mayMatch(const char* bytes, int size, const FileQuery& query)
+{
+    if (query.probe.isEmpty() || findCi(bytes, size, query.probe.constData(), int(query.probe.size())) >= 0)
+        return true;
+    // 含 Unicode 的候选仍须交给 Qt 折叠大小写，例如 É 或开尔文符号。
+    return std::any_of(bytes, bytes + size, [](unsigned char c) { return c >= 0x80; });
+}
+
 // 一段深索引条目（某个卷的 [from,to)），工作线程按段领活
 struct Seg {
     quint32 vol;
@@ -1120,8 +1193,8 @@ QVector<FileEntry> FileIndexer::search(const QString& query, int limit, int rese
 FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit, int reserveFolders) const
 {
     QVector<FileEntry> res, dirs;
-    const QString q = query.trimmed();
-    if (q.isEmpty() || limit <= 0)
+    const FileQuery q(query.trimmed());
+    if (!q.valid || limit <= 0)
         return {};
     const int cap = 2 * (limit + 1);
 
@@ -1130,20 +1203,13 @@ FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit,
     // ---- 快索引（source 0）：本来就是 QString，不物化新东西 ----
     QVector<const FileEntry*> qb[kFileBucketCount];
     for (const FileEntry& e : m_entries) {
-        const int idx = e.name.indexOf(q, 0, Qt::CaseInsensitive);
-        if (idx < 0)
-            continue;
-        const int bucket = fileBucket(e.name, q, e.isDir);
+        const int bucket = fileBucket(e.name, e.path, q, e.isDir);
         if (bucket >= 0)
             pushQuick(qb[bucket], e, cap);
     }
 
     // ---- 深索引（source 1）：映射快照分段并行 + 增量新增 ----
     QVector<DeepCand> db[kFileBucketCount];
-    const QByteArray q8 = q.toLower().toUtf8();
-    const char* ne = q8.constData();
-    const int neLen = int(q8.size());
-
     quint64 total = 0;
     for (const MappedVol& v : m_base)
         total += v.count;
@@ -1183,20 +1249,22 @@ FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit,
                     if (de.nameStart >= de.len || quint64(de.offset) + de.len > v.arenaLen)
                         continue;
                     const int nameLen = int(de.len) - int(de.nameStart);
-                    const int idx = findCi(arena + de.offset + de.nameStart, nameLen, ne, neLen);
-                    if (idx < 0)
+                    const char* path = arena + de.offset;
+                    const char* nameStart = path + de.nameStart;
+                    if (!mayMatch(q.probePath ? path : nameStart, q.probePath ? int(de.len) : nameLen, q))
                         continue;
                     DeepCand c;
-                    c.path = arena + de.offset;
+                    c.path = path;
                     c.len = int(de.len);
                     c.nameStart = int(de.nameStart);
                     c.isDir = de.isDir != 0;
                     bool astral = false;
                     utf16LenOf(c.path, c.len, &astral);
                     c.astral = astral;
-                    const QString name = QString::fromUtf8(arena + de.offset + de.nameStart, nameLen);
+                    const QString name = QString::fromUtf8(nameStart, nameLen);
                     c.nameSize = name.size();
-                    const int bucket = fileBucket(name, q, c.isDir);
+                    const int bucket = fileBucket(name, q.paths.isEmpty() ? QString() : QString::fromUtf8(path, de.len),
+                                                  q, c.isDir);
                     if (bucket >= 0)
                         pushBounded(me[bucket], c, cap);
                 }
@@ -1220,8 +1288,8 @@ FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit,
             continue;
         const char* nameStart = addArena + de.offset + de.nameStart;
         const int nameLen = int(de.len) - int(de.nameStart);
-        const int idx = findCi(nameStart, nameLen, ne, neLen);
-        if (idx < 0)
+        const char* path = addArena + de.offset;
+        if (!mayMatch(q.probePath ? path : nameStart, q.probePath ? int(de.len) : nameLen, q))
             continue;
         DeepCand c;
         c.path = addArena + de.offset;
@@ -1233,12 +1301,13 @@ FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit,
         c.astral = astral;
         const QString name = QString::fromUtf8(nameStart, nameLen);
         c.nameSize = name.size();
-        const int bucket = fileBucket(name, q, c.isDir);
+        const int bucket = fileBucket(name, q.paths.isEmpty() ? QString() : QString::fromUtf8(path, de.len),
+                                      q, c.isDir);
         if (bucket >= 0)
             pushBounded(db[bucket], c, cap);
     }
 
-    // ---- 按 (文件类型, 名称相关度, 来源, 名字长度, 路径) 发出去，边发边按路径去重 ----
+    // ---- 按 (名称相关度, 文件类型, 来源, 名字长度, 路径) 发出去，边发边按路径去重 ----
     QSet<QString> seen;
     const auto emitHit = [&](FileEntry entry) {
         auto& out = entry.isDir ? dirs : res;
@@ -1246,12 +1315,11 @@ FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit,
             out.append(std::move(entry));
     };
     for (int score = 0; score < kFileBucketCount; ++score) {
-        // 快索引只作为同一相关度桶内的稳定新鲜度优先级，不能把普通快索引文件
-        // 整体排到深索引 exe 前面。
+        // 同一相关度和类型优先显示快索引结果。
         for (int source = 0; source < 2; ++source) {
             if (source == 0) {
                 for (const FileEntry* e : qb[score]) {
-                    const QString key = e->path.toLower();
+                    const QString key = QDir::fromNativeSeparators(e->path).toCaseFolded();
                     if (seen.contains(key))
                         continue;
                     seen.insert(key);
@@ -1260,7 +1328,7 @@ FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit,
             } else {
                 for (const DeepCand& c : db[score]) {
                     const QString path = QString::fromUtf8(c.path, c.len);
-                    const QString key = path.toLower();
+                    const QString key = QDir::fromNativeSeparators(path).toCaseFolded();
                     if (seen.contains(key))
                         continue;
                     seen.insert(key);
@@ -1321,6 +1389,33 @@ bool FileIndexer::searchSelftest()
     const auto full = fixture.searchPage(QStringLiteral("创作"), 40);
     ok = ok && preview.hasMore && preview.entries.size() == 8
          && !full.hasMore && full.entries.size() == 14;
+    const auto addFile = [&fixture](const QString& path) {
+        const auto raw = path.toUtf8();
+        const auto suffix = raw.lastIndexOf('/') + 1;
+        const auto offset = quint32(fixture.m_addArena.size());
+        fixture.m_addArena += raw;
+        fixture.m_add.append({offset, quint32(raw.size()), quint32(suffix), 0, offset + 100});
+    };
+    const QString unicode = QStringLiteral("D:/资料 库/École.txt");
+    const QString folded = QStringLiteral("D:/其他/école.txt");
+    addFile(unicode);
+    fixture.m_entries.append({QStringLiteral("École.txt"), unicode, false});
+    fixture.m_entries.append({QStringLiteral("école.txt"), folded, false});
+    addFile(QStringLiteral("D:/资料 库/项目周报-报告.pdf"));
+    addFile(QStringLiteral("D:/资料 库/项目周报-报告.txt"));
+    addFile(QStringLiteral("D:/资料 库/项目周报备份报告.pdf"));
+    for (int i = 0; i < 12; ++i)
+        addFile(QStringLiteral("D:/bin/report.txt-helper-%1.exe").arg(i));
+    addFile(QStringLiteral("D:/docs/report.txt"));
+    const auto unicodeHits = fixture.search(QStringLiteral("école"), 8);
+    const auto pathHits = fixture.search(QStringLiteral("path:\"资料 库\" name:école.txt"), 8);
+    const auto words = fixture.search(QStringLiteral("项目 报告 ext:pdf"), 8);
+    const auto phrase = fixture.search(QStringLiteral("\"周报-报告\" ext:pdf"), 8);
+    const auto exact = fixture.search(QStringLiteral("report.txt"), 8);
+    ok = ok && unicodeHits.size() == 2 && pathHits.size() == 1 && pathHits.first().path == unicode
+        && words.size() == 2 && phrase.size() == 1 && phrase.first().name == QStringLiteral("项目周报-报告.pdf")
+        && !exact.isEmpty() && exact.first().name == QStringLiteral("report.txt")
+        && fixture.search(QStringLiteral("name:\"创作灵感🎵.wav\""), 8).size() == 1;
     // 测试借用内存，不交给 Windows 的映射释放接口。
     fixture.m_mapView = nullptr;
     fixture.m_base.clear();
