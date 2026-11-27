@@ -16,7 +16,6 @@
 #include <QStorageInfo>
 #include <QTemporaryDir>
 #include <QTimer>
-#include <QRegularExpression>
 
 #include <algorithm>
 #include <atomic>
@@ -259,6 +258,18 @@ QStringList fixedDriveRoots()
     return roots;
 }
 
+QString volumeIdentity(const QString& root)
+{
+    const QString nativeRoot = QDir::toNativeSeparators(rootPrefix(root));
+    WCHAR name[64]{};
+    if (!GetVolumeNameForVolumeMountPointW(reinterpret_cast<LPCWSTR>(nativeRoot.utf16()), name, DWORD(std::size(name))))
+        return {};
+    return QString::fromWCharArray(name).toCaseFolded();
+}
+
+constexpr quint64 kRecordNumberMask = 0x0000FFFFFFFFFFFFull;
+constexpr qsizetype kDeltaLimit = 30000;
+
 // 映射视图里的一条打包条目（21 字节，与 deepindex.dat 的存储布局一致）
 #pragma pack(push, 1)
 struct PackedDeepEntry {
@@ -271,6 +282,7 @@ struct PackedDeepEntry {
 #pragma pack(pop)
 
 constexpr int kPackedEntrySize = 21;
+static_assert(sizeof(PackedDeepEntry) == kPackedEntrySize);
 
 // ---------- 实时监听（快索引） ----------
 
@@ -373,10 +385,11 @@ int FileIndexer::deepCount() const
 {
     QReadLocker lock(&m_lock);
     int n = 0;
-    for (const MappedVol& v : m_base)
-        n += int(v.count);
-    n -= m_removed.size();
-    n += m_add.size();
+    for (const auto& volume : m_base) {
+        n += int(volume.count);
+        if (auto delta = m_vols.constFind(volume.key()); delta != m_vols.cend())
+            n += delta->added.size() - delta->removed.size();
+    }
     return qMax(0, n);
 }
 
@@ -419,7 +432,12 @@ bool FileIndexer::restoreCachedSnapshot()
     if (m_running.loadRelaxed())
         return false;
     m_deepEnabled = cfg.value("index/deep", true).toBool();
-    return m_deepEnabled && (m_mapView || mapSnapshot(Utils::dataDir() + "/deepindex.dat"));
+    if (!m_deepEnabled)
+        return false;
+    if (!m_mapView && !mapSnapshot(Utils::dataDir() + "/deepindex.dat"))
+        return false;
+    verifyCachedVolumes();
+    return true;
 }
 
 QString FileIndexer::indexStatus(bool includeVolumes) const
@@ -433,18 +451,27 @@ QString FileIndexer::indexStatus(bool includeVolumes) const
     else if (!m_indexError.isEmpty())
         lines << (m_mapView ? QStringLiteral("保留上次快照") : QStringLiteral("仅快索引可用"))
                  + QStringLiteral(" · ") + m_indexError;
+    else if (!m_liveError.isEmpty() || m_snapshotNeedsRewrite)
+        lines << QStringLiteral("部分卷索引待更新");
     else if (m_mapView)
         lines << QStringLiteral("文件索引已就绪");
     else
         lines << QStringLiteral("深索引未就绪");
+    if (!m_liveError.isEmpty())
+        lines << m_liveError;
     if (includeVolumes && m_mapView) {
         if (m_lastPublished.isValid())
             lines << QStringLiteral("最近成功更新 %1").arg(m_lastPublished.toString("yyyy-MM-dd HH:mm:ss"));
-        for (qsizetype i = 0; i < m_base.size(); ++i) {
-            const auto& volume = m_base[i];
-            const auto method = m_methods.value(i, volume.journalId
-                ? QStringLiteral("NTFS 快照") : QStringLiteral("快照来源待确认"));
-            lines << QStringLiteral("%1  %2  %3 条").arg(volume.root, method).arg(volume.count);
+        for (const auto& volume : m_base) {
+            const auto delta = m_vols.constFind(volume.key());
+            const auto updated = delta != m_vols.cend() && delta->updated.isValid() ? delta->updated : volume.updated;
+            const auto method = volume.method.isEmpty() ? QStringLiteral("快照来源待确认") : volume.method;
+            const auto entries = delta == m_vols.cend() ? int(volume.count)
+                : qMax(0, int(volume.count) + int(delta->added.size()) - int(delta->removed.size()));
+            auto line = QStringLiteral("%1  %2  %3 条").arg(volume.root, method).arg(entries);
+            if (updated.isValid())
+                line += QStringLiteral(" · %1").arg(updated.toString("yyyy-MM-dd HH:mm:ss"));
+            lines << line;
         }
     }
     if (includeVolumes)
@@ -463,14 +490,16 @@ bool FileIndexer::clearCache(QString* error)
     unmapSnapshot();
     QFile snapshot(path);
     if (snapshot.exists() && !snapshot.remove()) {
-        mapSnapshot(path);
+        if (mapSnapshot(path))
+            verifyCachedVolumes();
         *error = QStringLiteral("无法清除快照：%1").arg(snapshot.errorString());
         return false;
     }
     resetDelta();
-    m_methods.clear();
     m_lastPublished = {};
+    m_snapshotNeedsRewrite = false;
     m_indexError.clear();
+    m_liveError.clear();
     QFile oldState(Utils::dataDir() + "/usnstate.dat");
     if (oldState.exists() && !oldState.remove()) {
         *error = QStringLiteral("无法清除旧游标：%1").arg(oldState.errorString());
@@ -481,82 +510,65 @@ bool FileIndexer::clearCache(QString* error)
 
 void FileIndexer::reindexAsync(bool forceDeep)
 {
+    refreshAsync(forceDeep, false);
+}
+
+void FileIndexer::refreshAsync(bool forceDeep, bool liveOnly)
+{
     if (!m_running.testAndSetRelaxed(0, 1)) {
         m_pendingForce |= forceDeep;
         return;
     }
-    if (m_refreshTimer)
+    if (!liveOnly && m_refreshTimer)
         m_refreshTimer->stop();
-    emit indexingStarted();
+    if (m_liveTimer)
+        m_liveTimer->stop();
+    if (!liveOnly)
+        emit indexingStarted();
 
-    auto future = QtConcurrent::run([this, forceDeep]() -> int {
+    auto future = QtConcurrent::run([this, forceDeep, liveOnly]() -> SyncResult {
         QElapsedTimer timer;
         timer.start();
-
-        QSettings cfg(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
-        const bool deepEnabled = cfg.value("index/deep", true).toBool();
-
-        bool haveCache = false;
-        {
-            QWriteLocker lock(&m_lock);
-            m_deepEnabled = deepEnabled;
-            if (deepEnabled) {
-                haveCache = m_mapView || mapSnapshot(Utils::dataDir() + "/deepindex.dat");
-            } else {
-                unmapSnapshot();
-                resetDelta();
-                m_methods.clear();
-                m_lastPublished = {};
-                m_indexError.clear();
-            }
-        }
-
+        const QSettings cfg(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
+        const bool enabled = cfg.value("index/deep", true).toBool();
         const auto exclusions = exclusionNames(cfg);
-        const int deepLimit = qBound(100000, cfg.value("index/maxEntries", 5000000).toInt(), 20000000);
-        startWatchers(quickRoots(), exclusions);
-
-        // 4) 深索引更新：USN 增量优先（管理员 + 有状态），否则全量重建
-        if (deepEnabled) {
-            const DeepStatus st = (haveCache && !forceDeep)
-                ? incrementalDeep(deepLimit, exclusions) : DeepStatus::NeedRebuild;
-            if (st == DeepStatus::Ok) {
-                {
-                    QWriteLocker lock(&m_lock);
+        if (!liveOnly) {
+            {
+                QWriteLocker lock(&m_lock);
+                m_deepEnabled = enabled;
+                if (enabled && !m_mapView) {
+                    if (mapSnapshot(Utils::dataDir() + "/deepindex.dat"))
+                        verifyCachedVolumes();
+                } else if (!enabled) {
+                    unmapSnapshot();
+                    resetDelta();
+                    m_lastPublished = {};
+                    m_snapshotNeedsRewrite = false;
                     m_indexError.clear();
-                    m_lastPublished = QDateTime::currentDateTime();
+                    m_liveError.clear();
                 }
-                Utils::log(QString("deep index incremental ok in %1ms (quick=%2 deep=%3)")
-                               .arg(timer.elapsed()).arg(count()).arg(deepCount()));
-            } else if (st == DeepStatus::NoAccess && !forceDeep && !cacheTooOld()) {
-                recordError(QStringLiteral("本次未取得卷访问权限"));
-                Utils::log(QString("deep index: no admin rights, keep snapshot "
-                                   "(quick=%1 deep=%2)").arg(count()).arg(deepCount()));
-            } else {
-                QElapsedTimer t2;
-                t2.start();
-                if (rebuildDeepAll(deepLimit, exclusions))
-                    Utils::log(QString("deep index full rebuild in %1s (quick=%2 deep=%3)")
-                                   .arg(t2.elapsed() / 1000).arg(count()).arg(deepCount()));
             }
+            startWatchers(quickRoots(), exclusions);
         }
+        if (!enabled)
+            return {};
 
-        int total = 0;
-        {
-            QReadLocker lock(&m_lock);
-            total = m_entries.size();
-            for (const MappedVol& v : m_base)
-                total += int(v.count);
-            total += m_add.size();
-            total -= qMin<qint64>(m_removed.size(), total > 0 ? total : 0);
-        }
-        return total;
+        const int limit = qBound(100000, cfg.value("index/maxEntries", 5000000).toInt(), 20000000);
+        const int hours = qBound(0, cfg.value("index/refreshHours", 6).toInt(), 168);
+        const auto result = syncVolumes(forceDeep, liveOnly, limit, exclusions, hours);
+        if (!liveOnly)
+            Utils::log(QStringLiteral("文件索引刷新耗时 %1 ms · 快索引 %2 · 深索引 %3")
+                           .arg(timer.elapsed()).arg(count()).arg(deepCount()));
+        return result;
     });
 
-    auto* watcher = new QFutureWatcher<int>(this);
-    connect(watcher, &QFutureWatcher<int>::finished, this, [this, watcher] {
-        QSettings cfg(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
+    auto* watcher = new QFutureWatcher<SyncResult>(this);
+    connect(watcher, &QFutureWatcher<SyncResult>::finished, this, [this, watcher, liveOnly] {
+        const auto result = watcher->result();
+        watcher->deleteLater();
+        const QSettings cfg(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
         const int hours = qBound(0, cfg.value("index/refreshHours", 6).toInt(), 168);
-        if (hours > 0) {
+        if (!liveOnly && hours > 0) {
             if (!m_refreshTimer) {
                 m_refreshTimer = new QTimer(this);
                 m_refreshTimer->setSingleShot(true);
@@ -564,11 +576,21 @@ void FileIndexer::reindexAsync(bool forceDeep)
             }
             m_refreshTimer->start(hours * 3600 * 1000);
         }
+        if ((hours > 0 && result.live) || result.more) {
+            if (!m_liveTimer) {
+                m_liveTimer = new QTimer(this);
+                m_liveTimer->setSingleShot(true);
+                connect(m_liveTimer, &QTimer::timeout, this, [this] { refreshAsync(false, true); });
+            }
+            m_liveTimer->start(2000);
+        }
         m_running.storeRelaxed(0);
-        emit indexingFinished(watcher->result());
-        watcher->deleteLater();
+        if (!liveOnly || result.changed)
+            emit indexingFinished(count() + deepCount());
         if (std::exchange(m_pendingForce, false))
             reindexAsync(true);
+        else if (m_refreshTimer && hours && !m_refreshTimer->isActive())
+            reindexAsync();
     });
     watcher->setFuture(future);
 }
@@ -586,7 +608,6 @@ void FileIndexer::unmapSnapshot()
     m_mapView = nullptr;
     m_mapObj = nullptr;
     m_mapFile = nullptr;
-    m_mapSize = 0;
     m_base.clear();
 }
 
@@ -618,28 +639,42 @@ bool FileIndexer::mapSnapshot(const QString& path)
     const char* p = (const char*)view;
     const char* end = (const char*)view + sz.QuadPart;
     auto readU32 = [&](quint32* out) {
-        if (p + 4 > end) return false;
+        if (end - p < 4) return false;
         memcpy(out, p, 4); p += 4; return true;
     };
     auto readU64 = [&](quint64* out) {
-        if (p + 8 > end) return false;
+        if (end - p < 8) return false;
         memcpy(out, p, 8); p += 8; return true;
     };
 
+    const auto readText = [&](QString* result) {
+        quint32 length = 0;
+        if (!readU32(&length) || length > 16 * 1024 || length > end - p)
+            return false;
+        *result = QString::fromUtf8(p, length);
+        p += length;
+        return true;
+    };
     QVector<MappedVol> base;
     quint32 volCount = 0;
-    bool ok = memcmp(p, "LTDI2", 5) == 0;
+    const bool withIdentity = memcmp(p, "LTDI3", 5) == 0;
+    bool ok = withIdentity || memcmp(p, "LTDI2", 5) == 0;
     if (ok) {
         p += 5;
         ok = readU32(&volCount) && volCount <= 64;
     }
     if (ok) {
         for (quint32 vi = 0; vi < volCount && ok; ++vi) {
-            quint32 rootLen = 0;
-            if (!readU32(&rootLen) || rootLen == 0 || rootLen > end - p) { ok = false; break; }
             MappedVol v;
-            v.root = QString::fromUtf8(p, int(rootLen));
-            p += rootLen;
+            if (!readText(&v.root) || v.root.isEmpty()) { ok = false; break; }
+            if (withIdentity) {
+                quint64 updated = 0;
+                if (!readText(&v.identity) || !readText(&v.method) || !readU64(&updated)) {
+                    ok = false;
+                    break;
+                }
+                v.updated = QDateTime::fromMSecsSinceEpoch(qint64(updated));
+            }
             if (!readU64(&v.journalId) || !readU64(&v.nextUsn)) { ok = false; break; }
             quint32 count = 0, arenaLen = 0;
             if (!readU32(&count) || !readU32(&arenaLen) || count > 20000000u) { ok = false; break; }
@@ -663,21 +698,28 @@ bool FileIndexer::mapSnapshot(const QString& path)
     m_mapFile = file;
     m_mapObj = mapObj;
     m_mapView = view;
-    m_mapSize = sz.QuadPart;
     m_base = base;
     m_lastPublished = QFileInfo(path).lastModified();
     return true;
 }
 
+void FileIndexer::verifyCachedVolumes()
+{
+    const auto removed = std::remove_if(m_base.begin(), m_base.end(), [&](const MappedVol& volume) {
+        if (volume.identity.isEmpty() || volume.identity == volumeIdentity(volume.root))
+            return false;
+        m_vols.remove(volume.key());
+        return true;
+    });
+    m_snapshotNeedsRewrite |= removed != m_base.end();
+    m_base.erase(removed, m_base.end());
+}
 
 // ---------- 深索引：全量重建 ----------
 
 void FileIndexer::resetDelta()
 {
     m_vols.clear();
-    m_add.clear();
-    m_addArena.clear();
-    m_removed.clear();
 }
 
 void FileIndexer::recordError(const QString& error)
@@ -687,362 +729,413 @@ void FileIndexer::recordError(const QString& error)
     Utils::log(QStringLiteral("文件索引刷新失败 · %1").arg(error));
 }
 
-bool FileIndexer::publishSnapshot(QSaveFile& file, const QString& path, const QStringList& methods)
+bool FileIndexer::publishSnapshot(QSaveFile& file, const QString& path, const QSet<QString>& retained)
 {
     QWriteLocker lock(&m_lock);
     const bool hadSnapshot = m_mapView != nullptr;
     const auto lastPublished = m_lastPublished;
     unmapSnapshot();
     if (!file.commit()) {
-        if (hadSnapshot && mapSnapshot(path))
+        if (hadSnapshot && mapSnapshot(path)) {
             m_lastPublished = lastPublished;
-        else
+            if (m_snapshotNeedsRewrite)
+                verifyCachedVolumes();
+        } else {
             resetDelta();
+        }
         m_indexError = QStringLiteral("快照替换失败：%1").arg(file.errorString());
     } else {
-        resetDelta();
-        m_methods.clear();
         m_lastPublished = {};
         if (mapSnapshot(path)) {
-            m_methods = methods;
+            for (auto it = m_vols.begin(); it != m_vols.end(); ) {
+                if (retained.contains(it.key()))
+                    ++it;
+                else
+                    it = m_vols.erase(it);
+            }
             m_indexError.clear();
-            for (qsizetype i = 0; i < m_base.size(); ++i)
-                Utils::log(QStringLiteral("文件索引发布 · %1 · %2 · %3 条")
-                               .arg(m_base[i].root, m_methods.value(i)).arg(m_base[i].count));
+            m_snapshotNeedsRewrite = false;
+            for (const auto& volume : m_base) {
+                if (!retained.contains(volume.key()))
+                    Utils::log(QStringLiteral("文件索引发布 · %1 · %2 · %3 条")
+                                   .arg(volume.root, volume.method).arg(volume.count));
+            }
             return true;
         }
+        resetDelta();
         m_indexError = QStringLiteral("新快照已保存，挂载失败");
     }
     Utils::log(QStringLiteral("文件索引刷新失败 · %1").arg(m_indexError));
     return false;
 }
 
-bool FileIndexer::rebuildDeepAll(int limit, const QSet<QString>& exclusions)
+FileIndexer::VolumeImage FileIndexer::buildVolume(const QString& root, const QString& identity,
+                                                  int limit, const QSet<QString>& exclusions)
 {
-    const QStringList roots = fixedDriveRoots();
-
-    // 构建临时卷数据（MFT 优先，失败回退目录遍历）
-    struct FreshVol {
-        QString root;
-        QVector<FileDeepEntry> entries;
-        QByteArray arena;
-        quint64 journalId = 0, nextUsn = 0;
+    VolumeImage image;
+    auto& volume = image.volume;
+    volume.root = root;
+    volume.identity = identity;
+    const auto append = [&](const QByteArray& name, const QByteArray& path, bool dir, quint64 frn) {
+        if (volume.count >= quint32(limit) || quint64(image.arena.size()) + quint64(path.size()) > UINT32_MAX)
+            return false;
+        const PackedDeepEntry entry{quint32(image.arena.size()), quint32(path.size()),
+                                    quint32(path.size() - name.size()), quint8(dir), frn};
+        image.entries.append(reinterpret_cast<const char*>(&entry), sizeof(entry));
+        image.arena += path;
+        ++volume.count;
+        return true;
     };
-    QStringList methods;
-    QVector<FreshVol> fresh;
-    fresh.reserve(roots.size());
+    UsnIndex::VolumeHandle handle;
+    UsnIndex::EnumResult enumeration;
+    if (handle.open(root) && UsnIndex::enumVolumeMft(handle.vol, enumeration, true)) {
+        struct DirectoryPath { QByteArray path; bool visited = false; };
+        QHash<quint64, int> directories;
+        QVector<DirectoryPath> directoryPaths(enumeration.frn.size());
+        for (int i = 0; i < enumeration.frn.size(); ++i)
+            if (enumeration.attrs[i] & FILE_ATTRIBUTE_DIRECTORY)
+                directories.insert(enumeration.frn[i], i);
 
-    for (const QString& root : roots) {
-        FreshVol v;
-        v.root = root;
-
-        UsnIndex::VolumeHandle vol;
-        UsnIndex::EnumResult er;
-        bool mftOk = false;
-        if (vol.open(root)) {
-            mftOk = UsnIndex::enumVolumeMft(vol.vol, er);
-            if (!mftOk)
-                Utils::log(QString("MFT enum failed for %1 err=%2").arg(root).arg(GetLastError()));
-            vol.close();
-        } else {
-            Utils::log(QString("volume open failed for %1 err=%2 (回退目录遍历)")
-                           .arg(root).arg(GetLastError()));
-        }
-
-        if (mftOk) {
-            // 由 FRN 父链组合完整路径（memoized）
-            struct PathInfo { int off = -1; int len = 0; int nameLen8 = 0; bool emitFlag = false; bool done = false; };
-            const int n = er.frn.size();
-            QVector<PathInfo> info(n);
-            QHash<quint64, int> byFrn;
-            byFrn.reserve(n * 2);
-            for (int i = 0; i < n; ++i)
-                byFrn.insert(er.frn[i], i);
-
-            std::function<void(int)> compose = [&](int i) {
-                if (info[i].done)
-                    return;
-                info[i].done = true;
-                const QString name = QString::fromUtf16(
-                    reinterpret_cast<const char16_t*>(er.names.constData() + er.nameOff[i]),
-                    int(er.nameLen[i]) / 2);
-                QString parentPath;
-                bool parentEmit = true;
-                if (er.frn[i] == 5) { // 卷根
-                    parentPath = v.root;
-                    parentEmit = false;
-                } else if (er.parent[i] == 5) {
-                    parentPath = v.root;
-                } else {
-                    const int p = byFrn.value(er.parent[i], -1);
-                    if (p >= 0 && p != i) {
-                        compose(p);
-                        parentPath = QString::fromUtf8(v.arena.constData() + info[p].off, info[p].len);
-                        parentEmit = info[p].emitFlag;
-                    } else {
-                        parentPath = v.root; // 孤儿记录挂根
-                    }
-                }
-                const QString full = parentPath.endsWith('/')
-                    ? parentPath + name : parentPath + "/" + name;
-                const QByteArray utf8 = full.toUtf8();
-                info[i].off = v.arena.size();
-                v.arena.append(utf8);
-                info[i].len = utf8.size();
-                info[i].nameLen8 = int(name.toUtf8().size());
-                info[i].emitFlag = parentEmit && er.frn[i] != 5 && name != "."
-                                   && !name.startsWith('$') && !exclusions.contains(name.toCaseFolded())
-                                    && !(er.attrs[i] & kExcludedAttributes);
-            };
-
-            bool capped = false;
-            for (int i = 0; i < n; ++i) {
-                compose(i);
-                if (!info[i].emitFlag)
-                    continue;
-                if (v.entries.size() == limit) {
-                    capped = true;
-                    break;
-                }
-                FileDeepEntry e;
-                e.offset = quint32(info[i].off);
-                e.len = quint32(info[i].len);
-                e.nameStart = e.len - quint32(info[i].nameLen8);
-                e.isDir = (er.attrs[i] & FILE_ATTRIBUTE_DIRECTORY) != 0 ? 1 : 0;
-                e.frn = er.frn[i];
-                v.entries.append(e);
+        const QByteArray prefix = rootPrefix(root).toUtf8();
+        const auto allowed = [&](int i, const QString& name) {
+            return (enumeration.frn[i] & kRecordNumberMask) != 5 && name != "." && !name.startsWith('$')
+                && !exclusions.contains(name.toCaseFolded()) && !(enumeration.attrs[i] & kExcludedAttributes);
+        };
+        const auto nameAt = [&](int i) {
+            return QString::fromUtf16(
+                reinterpret_cast<const char16_t*>(enumeration.names.constData() + enumeration.nameOff[i]),
+                enumeration.nameLen[i] / 2);
+        };
+        const auto parentFor = [&](const auto& self, quint64 frn, int remaining) -> QByteArray {
+            if ((frn & kRecordNumberMask) == 5)
+                return prefix;
+            const int i = directories.value(frn, -1);
+            if (i < 0 || remaining <= 0)
+                return {};
+            auto& state = directoryPaths[i];
+            if (state.visited)
+                return state.path;
+            state.visited = true;
+            const auto name = nameAt(i);
+            if (allowed(i, name)) {
+                const auto parent = self(self, enumeration.parent[i], remaining - 1);
+                if (!parent.isEmpty())
+                    state.path = parent + name.toUtf8() + '/';
             }
-            methods << (capped ? QStringLiteral("NTFS 枚举 · 已达条目上限") : QStringLiteral("NTFS 枚举"));
-            if (!capped) {
-                v.journalId = er.journal.journalId;
-                v.nextUsn = er.journal.nextUsn;
+            return state.path;
+        };
+        bool capped = false;
+        for (int i = 0; i < enumeration.frn.size(); ++i) {
+            const auto name = nameAt(i);
+            if (!allowed(i, name))
+                continue;
+            const auto parent = parentFor(parentFor, enumeration.parent[i], 1024);
+            if (parent.isEmpty())
+                continue;
+            const auto utf8 = name.toUtf8();
+            if (!append(utf8, parent + utf8, (enumeration.attrs[i] & FILE_ATTRIBUTE_DIRECTORY) != 0, enumeration.frn[i])) {
+                capped = true;
+                break;
             }
-        } else {
-            // 无管理员权限 / 非 NTFS：目录遍历回退
-            Coverage coverage;
-            walkTree(root, kDirectoryDepth, exclusions, coverage, [&](const QString& name, const QString& path, bool isDir) {
-                const QByteArray utf8 = path.toUtf8();
-                if (v.entries.size() == limit || quint64(v.arena.size()) + quint64(utf8.size()) > UINT32_MAX)
-                    return false;
-                const quint32 offset = quint32(v.arena.size());
-                v.arena += utf8;
-                v.entries.append({offset, quint32(utf8.size()), quint32(utf8.size() - name.toUtf8().size()),
-                                  quint8(isDir), 0});
-                return true;
-            });
-            QString method = QStringLiteral("目录遍历");
-            if (coverage.unreadable)
-                method += QStringLiteral(" · %1 处未能完整读取").arg(coverage.unreadable);
-            if (coverage.limit)
-                method += QStringLiteral(" · 已达条目上限");
-            if (coverage.depthLimited)
-                method += QStringLiteral(" · 已达遍历深度");
-            methods << method;
         }
-        v.arena.squeeze();
-        v.entries.squeeze();
-        fresh.append(v);
+        volume.method = capped ? QStringLiteral("NTFS 枚举 · 已达条目上限") : QStringLiteral("NTFS 枚举");
+        if (!capped && !identity.isEmpty()) {
+            volume.journalId = enumeration.journal.journalId;
+            volume.nextUsn = enumeration.journal.nextUsn;
+        }
+    } else {
+        const auto error = GetLastError();
+        Utils::log(QStringLiteral("文件索引卷 %1 无法使用 NTFS 枚举 · 错误 %2").arg(root).arg(error));
+        Coverage coverage;
+        walkTree(root, kDirectoryDepth, exclusions, coverage, [&](const QString& name, const QString& path, bool isDir) {
+            return append(name.toUtf8(), path.toUtf8(), isDir, 0);
+        });
+        volume.method = QStringLiteral("目录遍历");
+        if (coverage.unreadable)
+            volume.method += QStringLiteral(" · %1 处未能完整读取").arg(coverage.unreadable);
+        if (coverage.limit)
+            volume.method += QStringLiteral(" · 已达条目上限");
+        if (coverage.depthLimited)
+            volume.method += QStringLiteral(" · 已达遍历深度");
     }
+    volume.arenaLen = quint32(image.arena.size());
+    volume.updated = QDateTime::currentDateTime();
+    return image;
+}
 
-    // 写文件（同一 LTDI2 布局），随后映射文件并释放内存副本
-    if (fresh.size() > 64 || std::any_of(fresh.cbegin(), fresh.cend(), [](const FreshVol& volume) {
-            return volume.entries.size() > 20000000 || quint64(volume.arena.size()) > UINT32_MAX;
-        })) {
-        recordError(QStringLiteral("扫描结果超出快照格式上限"));
+bool FileIndexer::writeSnapshot(const QString& path, const QVector<VolumeImage>& images, const QSet<QString>& retained)
+{
+    if (images.size() > 64) {
+        recordError(QStringLiteral("扫描结果超出快照格式的卷数上限"));
         return false;
     }
-    const QString path = Utils::dataDir() + "/deepindex.dat";
-    QSaveFile f(path);
-    if (!f.open(QIODevice::WriteOnly)) {
-        recordError(QStringLiteral("无法打开快照临时文件：%1").arg(f.errorString()));
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        recordError(QStringLiteral("无法打开快照临时文件：%1").arg(file.errorString()));
         return false;
     }
-    QByteArray out;
-    out.append("LTDI2", 5);
-    const auto put32 = [&out](quint32 x) { char b[4]; memcpy(b, &x, 4); out.append(b, 4); };
-    const auto put64 = [&out](quint64 x) { char b[8]; memcpy(b, &x, 8); out.append(b, 8); };
-    put32(quint32(fresh.size()));
-    for (const FreshVol& v : fresh) {
-        const QByteArray rootUtf8 = v.root.toUtf8();
-        put32(quint32(rootUtf8.size()));
-        out.append(rootUtf8);
-        put64(v.journalId);
-        put64(v.nextUsn);
-        put32(quint32(v.entries.size()));
-        put32(quint32(v.arena.size()));
-        QByteArray block;
-        block.reserve(v.entries.size() * kPackedEntrySize);
-        for (const FileDeepEntry& e : v.entries) {
-            char b[kPackedEntrySize];
-            memcpy(b, &e.offset, 4);
-            memcpy(b + 4, &e.len, 4);
-            memcpy(b + 8, &e.nameStart, 4);
-            b[12] = e.isDir;
-            memcpy(b + 13, &e.frn, 8);
-            block.append(b, kPackedEntrySize);
-        }
-        out.append(block);
-        out.append(v.arena);
+    QByteArray header("LTDI3");
+    const auto append = [&header](auto number) { header.append(reinterpret_cast<const char*>(&number), sizeof(number)); };
+    const auto text = [&](const QString& string) {
+        const auto bytes = string.toUtf8();
+        append(quint32(bytes.size()));
+        header += bytes;
+    };
+    const auto write = [&file](const QByteArray& bytes) { return file.write(bytes) == bytes.size(); };
+    append(quint32(images.size()));
+    bool ok = write(header);
+    for (const auto& image : images) {
+        if (!ok)
+            break;
+        const auto& volume = image.volume;
+        header.clear();
+        text(volume.root);
+        text(volume.identity);
+        text(volume.method);
+        append(quint64(volume.updated.toMSecsSinceEpoch()));
+        append(volume.journalId);
+        append(volume.nextUsn);
+        append(volume.count);
+        append(volume.arenaLen);
+        ok = image.entries.size() == qsizetype(volume.count) * kPackedEntrySize
+            && image.arena.size() == volume.arenaLen && write(header) && write(image.entries) && write(image.arena);
     }
-    if (f.write(out) != out.size() || !f.flush()) {
-        recordError(QStringLiteral("快照写入失败：%1").arg(f.errorString()));
+    if (!ok || !file.flush()) {
+        recordError(QStringLiteral("快照写入失败：%1").arg(file.errorString()));
         return false;
     }
-    return publishSnapshot(f, path, methods);
+    return publishSnapshot(file, path, retained);
 }
 
 // ---------- 深索引：USN 增量 ----------
 
-// 用 OpenFileById 拿一个文件引用号对应的完整路径（用于组合新增文件的路径）
-QString parentPathById(HANDLE vol, quint64 parentFrn)
+// 返回相对于卷的父路径，避免盘符别名或挂载点改变结果。
+static QString parentPathById(HANDLE vol, quint64 frn, const QString& volumeId, const QString& root)
 {
-    FILE_ID_DESCRIPTOR fid;
-    fid.dwSize = sizeof(fid);
-    fid.Type = FileIdType;
-    fid.FileId.QuadPart = LONGLONG(parentFrn);
-    HANDLE ph = OpenFileById(vol, &fid, GENERIC_READ,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                             nullptr, 0);
-    if (ph == INVALID_HANDLE_VALUE || !ph)
+    if ((frn & kRecordNumberMask) == 5)
+        return rootPrefix(root);
+    FILE_ID_DESCRIPTOR id{};
+    id.dwSize = sizeof(id);
+    id.Type = FileIdType;
+    id.FileId.QuadPart = LONGLONG(frn);
+    const HANDLE parent = OpenFileById(vol, &id, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, FILE_FLAG_BACKUP_SEMANTICS);
+    if (parent == INVALID_HANDLE_VALUE)
         return {};
-    WCHAR buf[4096];
-    const DWORD n = GetFinalPathNameByHandleW(ph, buf, 4096, FILE_NAME_NORMALIZED);
-    CloseHandle(ph);
-    if (n == 0)
+    QString name(512, Qt::Uninitialized);
+    DWORD size = GetFinalPathNameByHandleW(parent, reinterpret_cast<LPWSTR>(name.data()), DWORD(name.size()), VOLUME_NAME_GUID);
+    if (size >= DWORD(name.size()) && size < 32768) {
+        name.resize(size + 1);
+        size = GetFinalPathNameByHandleW(parent, reinterpret_cast<LPWSTR>(name.data()), DWORD(name.size()), VOLUME_NAME_GUID);
+    }
+    CloseHandle(parent);
+    if (!size || size >= DWORD(name.size()))
         return {};
-    QString path = QString::fromWCharArray(buf, int(n));
-    path.remove("\\\\?\\");
-    return QDir::fromNativeSeparators(path);
+    name.truncate(size);
+    if (!name.startsWith(volumeId, Qt::CaseInsensitive))
+        return {};
+    return rootPrefix(root) + QDir::fromNativeSeparators(name.mid(volumeId.size()));
 }
 
-FileIndexer::DeepStatus FileIndexer::incrementalDeep(int limit, const QSet<QString>& exclusions)
+bool FileIndexer::baseContains(const MappedVol& volume, quint64 frn) const
+{
+    // MFT 枚举快照按记录槽位排列，槽位重用时按完整引用号区分。
+    quint32 lo = 0, hi = volume.count;
+    const auto* entries = static_cast<const char*>(m_mapView) + volume.entryOff;
+    const quint64 slot = frn & kRecordNumberMask;
+    while (lo < hi) {
+        const quint32 mid = lo + (hi - lo) / 2;
+        PackedDeepEntry entry;
+        memcpy(&entry, entries + qsizetype(mid) * kPackedEntrySize, kPackedEntrySize);
+        const quint64 current = entry.frn & kRecordNumberMask;
+        if (current < slot)
+            lo = mid + 1;
+        else if (current > slot)
+            hi = mid;
+        else
+            return entry.frn == frn;
+    }
+    return false;
+}
+
+static bool indexableParent(QString parent, const QString& root, const QSet<QString>& exclusions)
+{
+    if (!pathIndexable(parent.mid(rootPrefix(root).size()), exclusions))
+        return false;
+    while (parent.size() > root.size()) {
+        const auto attrs = attributesOf(parent);
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & kExcludedAttributes))
+            return false;
+        parent = QFileInfo(parent).path();
+    }
+    return true;
+}
+
+void FileIndexer::applyChanges(const QString& key, quint64 next, const QHash<quint64, FileEntry>& changes)
 {
     QWriteLocker lock(&m_lock);
-    if (m_base.isEmpty())
-        return DeepStatus::NeedRebuild;
-    DeepStatus status = DeepStatus::Ok;
-    int changed = 0;
+    auto& delta = m_vols[key];
+    const auto volume = std::find_if(m_base.cbegin(), m_base.cend(),
+                                    [&](const MappedVol& v) { return v.key() == key; });
+    for (auto it = changes.cbegin(); it != changes.cend(); ++it) {
+        if (volume != m_base.cend() && baseContains(*volume, it.key()))
+            delta.removed.insert(it.key());
+        if (it->path.isEmpty())
+            delta.added.remove(it.key());
+        else
+            delta.added.insert(it.key(), it.value());
+    }
+    delta.nextUsn = next;
+    if (!changes.isEmpty()) {
+        delta.updated = QDateTime::currentDateTime();
+        m_lastPublished = delta.updated;
+    }
+}
 
-    for (const MappedVol& mv : m_base) {
-        // 找游标
-        VolRuntime* cur = nullptr;
-        for (VolRuntime& v : m_vols)
-            if (v.root.compare(mv.root, Qt::CaseInsensitive) == 0)
-                cur = &v;
-        if (!cur) {
-            m_vols.append({mv.root, mv.journalId, mv.nextUsn});
-            cur = &m_vols.last();
-        }
-        if (cur->journalId == 0 || cur->nextUsn == 0 || mv.count == 0 || mv.count >= quint32(limit)) {
-            status = DeepStatus::NeedRebuild;
-            continue;
-        }
-        UsnIndex::VolumeHandle vol;
-        if (!vol.open(mv.root)) {
-            Utils::log(QString("usn incremental skip %1: open failed err=%2 (需要管理员权限)")
-                           .arg(mv.root).arg(GetLastError()));
-            status = DeepStatus::NoAccess;
-            continue;
-        }
-        const UsnIndex::JournalInfo j = UsnIndex::queryJournal(vol.vol);
-        if (!j.ok || j.journalId != cur->journalId) {
-            Utils::log(QString("usn incremental skip %1: journal mismatch").arg(mv.root));
-            status = DeepStatus::NeedRebuild;
-            continue;
-        }
-        QVector<UsnIndex::RawChange> changes;
-        if (!UsnIndex::readChanges(vol.vol, cur->journalId, cur->nextUsn, j.nextUsn, changes)) {
-            status = DeepStatus::NeedRebuild;
-            continue;
-        }
-        if (changes.isEmpty()) {
-            cur->nextUsn = j.nextUsn;
-            continue;
-        }
+FileIndexer::SyncResult FileIndexer::syncVolumes(bool force, bool liveOnly, int limit,
+                                                 const QSet<QString>& exclusions, int hours)
+{
+    const QStringList roots = fixedDriveRoots();
+    QVector<VolumeImage> images;
+    images.reserve(roots.size());
+    QSet<QString> retained;
+    SyncResult result;
+    bool rewrite = !m_mapView || m_snapshotNeedsRewrite || roots.size() != m_base.size();
+    QStringList problems;
 
-        const HANDLE volHandle = vol.vol;
-        for (const UsnIndex::RawChange& c : changes) {
-            const bool isDir = (c.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            if (c.reason & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME)) {
-                if (isDir && (c.reason & USN_REASON_RENAME_NEW_NAME))
-                    return DeepStatus::NeedRebuild; // 目录改名 → 整棵子树路径失效
-                if (exclusions.contains(c.name.toCaseFolded()) || c.name.startsWith('$') || c.name == "."
-                    || (c.attrs & kExcludedAttributes))
-                    continue;
-                // 父目录路径：优先用 OpenFileById（不依赖任何内存索引）
-                QString parentPath;
-                if (c.parentFrn == 5) {
-                    parentPath = mv.root;
-                } else {
-                    parentPath = parentPathById(volHandle, c.parentFrn);
-                    if (parentPath.isEmpty()) {
-                        // 父目录已不在（瞬间删除等）
-                        continue;
-                    }
-                }
-                if (!pathIndexable(parentPath, exclusions))
-                    continue;
-                const QString full = parentPath.endsWith('/')
-                    ? parentPath + c.name : parentPath + "/" + c.name;
-                FileDeepEntry e;
-                const QByteArray u8 = full.toUtf8();
-                e.offset = quint32(m_addArena.size());
-                m_addArena.append(u8);
-                e.len = quint32(m_addArena.size() - e.offset);
-                e.nameStart = e.len - quint32(c.name.toUtf8().size());
-                e.isDir = isDir ? 1 : 0;
-                e.frn = c.frn;
-                m_add.append(e);
-                ++changed;
-            }
-            if (c.reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME)) {
-                // 删除 = 墓碑（基础快照按 frn 跳过）；增量新增的条目直接移除
-                for (int i = m_add.size() - 1; i >= 0; --i) {
-                    if (m_add[i].frn == c.frn) {
-                        m_add.removeAt(i);
+    for (const QString& root : roots) {
+        const QString identity = volumeIdentity(root);
+        const auto old = std::find_if(m_base.cbegin(), m_base.cend(), [&](const MappedVol& volume) {
+            return volume.root.compare(root, Qt::CaseInsensitive) == 0;
+        });
+        const bool sameVolume = old != m_base.cend() && !identity.isEmpty() && old->identity == identity;
+        bool rebuild = force || !sameVolume || (!liveOnly && (!old->journalId || old->count > quint32(limit)));
+        if (!rebuild && old->journalId) {
+            UsnIndex::VolumeHandle handle;
+            if (!handle.open(root)) {
+                result.live |= liveOnly && GetLastError() != ERROR_ACCESS_DENIED;
+                const auto updated = old->updated;
+                const bool stale = !updated.isValid() || (hours > 0 && updated.secsTo(QDateTime::currentDateTime()) >= hours * 3600);
+                rebuild = !liveOnly && stale;
+                if (!rebuild)
+                    problems << QStringLiteral("%1 卷暂不可访问，保留快照").arg(root);
+            } else {
+                const auto journal = UsnIndex::queryJournal(handle.vol);
+                result.live |= journal.ok || UsnIndex::checkCursor(journal, old->journalId, old->nextUsn)
+                    == UsnIndex::ChangeState::Retry;
+                const QString key = old->key();
+                const auto prior = m_vols.constFind(key);
+                quint64 cursor = prior == m_vols.cend() ? old->nextUsn : prior->nextUsn;
+                constexpr int maxBatches = 4;
+                for (int i = 0; i < maxBatches; ++i) {
+                    const auto batch = UsnIndex::readChanges(handle.vol, journal, old->journalId, cursor);
+                    if (batch.state == UsnIndex::ChangeState::Rebuild) {
+                        rebuild = true;
                         break;
                     }
+                    if (batch.state == UsnIndex::ChangeState::Retry) {
+                        problems << QStringLiteral("%1 USN 暂时无法读取，稍后重试").arg(root);
+                        break;
+                    }
+                    if (batch.nextUsn == cursor)
+                        break;
+
+                    QHash<quint64, UsnIndex::RawChange> latest;
+                    for (const auto& record : batch.records) {
+                        if ((record.frn & kRecordNumberMask) == 5)
+                            continue;
+                        const bool dir = (record.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                        if (dir && (record.reason & (USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME))) {
+                            // 目录变化会影响旧快照中整棵子树，只重建这一卷。
+                            rebuild = true;
+                            break;
+                        }
+                        latest.insert(record.frn, record);
+                    }
+                    if (rebuild)
+                        break;
+                    QHash<quint64, FileEntry> changes;
+                    QHash<quint64, QString> parents;
+                    const auto active = m_vols.constFind(key);
+                    for (const auto& record : std::as_const(latest)) {
+                        const bool deleted = (record.reason & USN_REASON_FILE_DELETE)
+                            || ((record.reason & USN_REASON_RENAME_OLD_NAME) && !(record.reason & USN_REASON_RENAME_NEW_NAME));
+                        const bool allowed = !deleted && !record.name.isEmpty() && !record.name.startsWith('$')
+                            && !exclusions.contains(record.name.toCaseFolded()) && !(record.attrs & kExcludedAttributes);
+                        const bool dir = (record.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                        FileEntry entry;
+                        auto parent = parents.constFind(record.parentFrn);
+                        if (allowed) {
+                            if (parent == parents.cend()) {
+                                const auto resolved = parentPathById(handle.vol, record.parentFrn, identity, root);
+                                if (resolved.isEmpty()) {
+                                    rebuild = true;
+                                    break;
+                                }
+                                parent = parents.insert(record.parentFrn,
+                                    indexableParent(resolved, root, exclusions) ? resolved : QString());
+                            }
+                            if (!parent->isEmpty())
+                                entry = {record.name, rootPrefix(*parent) + record.name, dir};
+                        }
+                        if (dir && !deleted && !(record.reason & USN_REASON_FILE_CREATE)) {
+                            const bool baseHad = baseContains(*old, record.frn);
+                            const bool indexed = active == m_vols.cend() ? baseHad
+                                : active->added.contains(record.frn) || (baseHad && !active->removed.contains(record.frn));
+                            if (indexed != !entry.path.isEmpty()) {
+                                rebuild = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        changes.insert(record.frn, std::move(entry));
+                    }
+                    if (rebuild)
+                        break;
+                    applyChanges(key, batch.nextUsn, changes);
+                    const auto& delta = std::as_const(m_vols).find(key).value();
+                    result.changed |= !changes.isEmpty();
+                    rebuild = delta.added.size() + delta.removed.size() > kDeltaLimit
+                        || int(old->count) + delta.added.size() - delta.removed.size() > limit;
+                    cursor = batch.nextUsn;
+                    if (!rebuild && i == maxBatches - 1 && cursor < journal.nextUsn)
+                        result.more = true;
+                    if (rebuild || cursor == journal.nextUsn)
+                        break;
                 }
-                m_removed.insert(c.frn);
-                ++changed;
             }
         }
-        cur->nextUsn = j.nextUsn;
-        Q_UNUSED(changed);
-    }
-    if (m_add.size() + m_removed.size() > 30000) {
-        Utils::log("delta too large, triggering full rebuild");
-        return DeepStatus::NeedRebuild;
-    }
-    return status;
-}
 
-bool FileIndexer::cacheTooOld() const
-{
-    QFileInfo f(Utils::dataDir() + "/deepindex.dat");
-    if (!f.exists())
-        return true;
-    QSettings cfg(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
-    const int hours = cfg.value("index/refreshHours", 6).toInt();
-    if (hours <= 0)
-        return false;
-    return f.lastModified().msecsTo(QDateTime::currentDateTime()) > qint64(hours) * 3600 * 1000;
-}
-
-void FileIndexer::removeDeltaByFrn(quint64 frn)
-{
-    for (int i = m_add.size() - 1; i >= 0; --i) {
-        if (m_add[i].frn == frn) {
-            m_add.removeAt(i);
-            return;
+        if (rebuild) {
+            auto image = buildVolume(root, identity, limit, exclusions);
+            result.live |= image.volume.journalId != 0;
+            result.more |= image.volume.journalId != 0;
+            images.append(std::move(image));
+            rewrite = true;
+        } else {
+            // 其他卷的数据直接从旧映射复制，快照记录的游标与该卷内容一致。
+            const auto* bytes = static_cast<const char*>(m_mapView);
+            images.append({*old,
+                QByteArray::fromRawData(bytes + old->entryOff, qsizetype(old->count) * kPackedEntrySize),
+                QByteArray::fromRawData(bytes + old->arenaOff, old->arenaLen)});
+            retained.insert(old->key());
         }
     }
-}
 
-void FileIndexer::applyUsnDelete(quint64 frn)
-{
-    m_removed.insert(frn);
-    removeDeltaByFrn(frn);
+    if (rewrite && !writeSnapshot(Utils::dataDir() + "/deepindex.dat", images, retained)) {
+        result.changed = true;
+        return result;
+    }
+    result.changed |= rewrite;
+    const QString current = problems.join(QStringLiteral(" · "));
+    QWriteLocker lock(&m_lock);
+    if (m_liveError != current) {
+        m_liveError = current;
+        result.changed = true;
+        if (!current.isEmpty())
+            Utils::log(QStringLiteral("文件索引部分更新 · %1").arg(current));
+    }
+    return result;
 }
 
 // ---------- 搜索 ----------
@@ -1201,11 +1294,23 @@ FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit,
     QReadLocker lock(&m_lock);
 
     // ---- 快索引（source 0）：本来就是 QString，不物化新东西 ----
-    QVector<const FileEntry*> qb[kFileBucketCount];
-    for (const FileEntry& e : m_entries) {
-        const int bucket = fileBucket(e.name, e.path, q, e.isDir);
+    QVector<const FileEntry*> qb[kFileBucketCount], ab[kFileBucketCount];
+    const auto addQuick = [&](QVector<const FileEntry*>* target, const FileEntry& entry) {
+        const int bucket = fileBucket(entry.name, entry.path, q, entry.isDir);
         if (bucket >= 0)
-            pushQuick(qb[bucket], e, cap);
+            pushQuick(target[bucket], entry, cap);
+    };
+    for (const FileEntry& e : m_entries)
+        addQuick(qb, e);
+
+    QVector<const VolRuntime*> deltas;
+    deltas.reserve(m_base.size());
+    for (const auto& v : m_base) {
+        auto delta = m_vols.constFind(v.key());
+        deltas.append(delta == m_vols.cend() ? nullptr : &delta.value());
+        if (delta != m_vols.cend())
+            for (const auto& entry : delta->added)
+                addQuick(ab, entry);
     }
 
     // ---- 深索引（source 1）：映射快照分段并行 + 增量新增 ----
@@ -1241,10 +1346,11 @@ FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit,
                 const MappedVol& v = m_base[int(sg.vol)];
                 const char* entries = static_cast<const char*>(m_mapView) + v.entryOff;
                 const char* arena = static_cast<const char*>(m_mapView) + v.arenaOff;
+                const auto* delta = deltas.at(sg.vol);
                 for (quint32 i = sg.from; i < sg.to; ++i) {
                     PackedDeepEntry de;
                     memcpy(&de, entries + qint64(i) * kPackedEntrySize, kPackedEntrySize);
-                    if (m_removed.contains(de.frn))
+                    if (delta && delta->removed.contains(de.frn))
                         continue;
                     if (de.nameStart >= de.len || quint64(de.offset) + de.len > v.arenaLen)
                         continue;
@@ -1253,20 +1359,15 @@ FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit,
                     const char* nameStart = path + de.nameStart;
                     if (!mayMatch(q.probePath ? path : nameStart, q.probePath ? int(de.len) : nameLen, q))
                         continue;
-                    DeepCand c;
-                    c.path = path;
-                    c.len = int(de.len);
-                    c.nameStart = int(de.nameStart);
-                    c.isDir = de.isDir != 0;
-                    bool astral = false;
-                    utf16LenOf(c.path, c.len, &astral);
-                    c.astral = astral;
-                    const QString name = QString::fromUtf8(nameStart, nameLen);
-                    c.nameSize = name.size();
+                    const auto name = QString::fromUtf8(nameStart, nameLen);
+                    const bool directory = de.isDir != 0;
                     const int bucket = fileBucket(name, q.paths.isEmpty() ? QString() : QString::fromUtf8(path, de.len),
-                                                  q, c.isDir);
-                    if (bucket >= 0)
-                        pushBounded(me[bucket], c, cap);
+                                                  q, directory);
+                    if (bucket < 0)
+                        continue;
+                    bool astral = false;
+                    utf16LenOf(path, de.len, &astral);
+                    pushBounded(me[bucket], {path, int(de.len), int(de.nameStart), int(name.size()), directory, astral}, cap);
                 }
             }
         };
@@ -1281,61 +1382,26 @@ FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit,
                 pushBounded(db[int(i % kFileBucketCount)], c, cap);
     }
 
-    // 增量新增那批（几千条量级，留在本线程扫）
-    const char* addArena = m_addArena.constData();
-    for (const FileDeepEntry& de : m_add) {
-        if (de.nameStart >= de.len || quint64(de.offset) + de.len > quint64(m_addArena.size()))
-            continue;
-        const char* nameStart = addArena + de.offset + de.nameStart;
-        const int nameLen = int(de.len) - int(de.nameStart);
-        const char* path = addArena + de.offset;
-        if (!mayMatch(q.probePath ? path : nameStart, q.probePath ? int(de.len) : nameLen, q))
-            continue;
-        DeepCand c;
-        c.path = addArena + de.offset;
-        c.len = int(de.len);
-        c.nameStart = int(de.nameStart);
-        c.isDir = de.isDir != 0;
-        bool astral = false;
-        utf16LenOf(c.path, c.len, &astral);
-        c.astral = astral;
-        const QString name = QString::fromUtf8(nameStart, nameLen);
-        c.nameSize = name.size();
-        const int bucket = fileBucket(name, q.paths.isEmpty() ? QString() : QString::fromUtf8(path, de.len),
-                                      q, c.isDir);
-        if (bucket >= 0)
-            pushBounded(db[bucket], c, cap);
-    }
-
-    // ---- 按 (名称相关度, 文件类型, 来源, 名字长度, 路径) 发出去，边发边按路径去重 ----
+    // 先快索引及已应用增量，再同一分桶内的基础快照。
     QSet<QString> seen;
     const auto emitHit = [&](FileEntry entry) {
         auto& out = entry.isDir ? dirs : res;
-        if (out.size() <= limit)
-            out.append(std::move(entry));
+        if (out.size() > limit)
+            return;
+        const auto key = QDir::fromNativeSeparators(entry.path).toCaseFolded();
+        if (seen.contains(key))
+            return;
+        seen.insert(key);
+        out.append(std::move(entry));
     };
     for (int score = 0; score < kFileBucketCount; ++score) {
-        // 同一相关度和类型优先显示快索引结果。
-        for (int source = 0; source < 2; ++source) {
-            if (source == 0) {
-                for (const FileEntry* e : qb[score]) {
-                    const QString key = QDir::fromNativeSeparators(e->path).toCaseFolded();
-                    if (seen.contains(key))
-                        continue;
-                    seen.insert(key);
-                    emitHit(*e);
-                }
-            } else {
-                for (const DeepCand& c : db[score]) {
-                    const QString path = QString::fromUtf8(c.path, c.len);
-                    const QString key = QDir::fromNativeSeparators(path).toCaseFolded();
-                    if (seen.contains(key))
-                        continue;
-                    seen.insert(key);
-                    emitHit({QString::fromUtf8(c.path + c.nameStart, c.len - c.nameStart), path, c.isDir});
-                }
-            }
-        }
+        for (const auto* entry : qb[score])
+            emitHit(*entry);
+        for (const auto* entry : ab[score])
+            emitHit(*entry);
+        for (const auto& candidate : db[score])
+            emitHit({QString::fromUtf8(candidate.path + candidate.nameStart, candidate.len - candidate.nameStart),
+                     QString::fromUtf8(candidate.path, candidate.len), candidate.isDir});
     }
     const bool hasMore = res.size() + dirs.size() > limit;
     const auto reserved = qMin<qsizetype>(qBound(0, reserveFolders, limit), dirs.size());
@@ -1359,23 +1425,19 @@ bool FileIndexer::searchSelftest()
     const QString path = base + QStringLiteral("创作灵感🎵.wav");
     const auto utf8 = path.toUtf8();
     const auto name = QFileInfo(path).fileName();
-    FileDeepEntry delta;
-    delta.len = utf8.size();
-    delta.nameStart = delta.len - name.toUtf8().size();
-    delta.frn = 1;
-    fixture.m_addArena = utf8;
-    fixture.m_add.append(delta);
+    MappedVol volume;
+    volume.root = QStringLiteral("D:/");
+    fixture.m_base.append(volume);
+    auto& delta = fixture.m_vols[volume.key()];
+    delta.added.insert(1, {name, path, false});
     const auto incremental = fixture.search(QStringLiteral("创作灵感"), 8);
     bool ok = incremental.size() == 1 && incremental[0].name == name && incremental[0].path == path;
-    PackedDeepEntry packed{};
-    packed.len = delta.len;
-    packed.nameStart = delta.nameStart;
-    packed.frn = 1;
+    const PackedDeepEntry packed{0, quint32(utf8.size()), quint32(utf8.size() - name.toUtf8().size()), 0, 1};
     QByteArray snapshot(reinterpret_cast<const char*>(&packed), kPackedEntrySize);
     snapshot.append(utf8);
-    fixture.m_add.clear();
+    delta.added.clear();
+    fixture.m_base.clear();
     fixture.m_mapView = snapshot.data();
-    MappedVol volume;
     volume.count = 1;
     volume.arenaOff = kPackedEntrySize;
     volume.arenaLen = utf8.size();
@@ -1389,12 +1451,8 @@ bool FileIndexer::searchSelftest()
     const auto full = fixture.searchPage(QStringLiteral("创作"), 40);
     ok = ok && preview.hasMore && preview.entries.size() == 8
          && !full.hasMore && full.entries.size() == 14;
-    const auto addFile = [&fixture](const QString& path) {
-        const auto raw = path.toUtf8();
-        const auto suffix = raw.lastIndexOf('/') + 1;
-        const auto offset = quint32(fixture.m_addArena.size());
-        fixture.m_addArena += raw;
-        fixture.m_add.append({offset, quint32(raw.size()), quint32(suffix), 0, offset + 100});
+    const auto addFile = [&delta](const QString& path) {
+        delta.added.insert(delta.added.size() + 100, {QFileInfo(path).fileName(), path, false});
     };
     const QString unicode = QStringLiteral("D:/资料 库/École.txt");
     const QString folded = QStringLiteral("D:/其他/école.txt");
@@ -1448,7 +1506,7 @@ bool FileIndexer::snapshotSelftest()
             data += full;
         QSaveFile file(path);
         return file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.flush()
-            && fixture.publishSnapshot(file, path, {QStringLiteral("目录遍历")});
+            && fixture.publishSnapshot(file, path);
     };
     if (!publish("old.txt") || fixture.search(QStringLiteral("old.txt"), 8).size() != 1)
         return false;
@@ -1463,7 +1521,7 @@ bool FileIndexer::snapshotSelftest()
     if (!rejected || fixture.m_lastPublished != stamp || fixture.m_indexError.isEmpty()
         || fixture.search(QStringLiteral("old.txt"), 8).size() != 1)
         return false;
-    fixture.m_removed.insert(1);
+    fixture.m_vols[fixture.m_base.first().key()].removed.insert(1);
     std::atomic<bool> consistent = true;
     std::thread reader([&] {
         for (int i = 0; i < 12; ++i) {
@@ -1474,7 +1532,7 @@ bool FileIndexer::snapshotSelftest()
     });
     const bool replaced = publish("new.txt");
     reader.join();
-    if (!replaced || !consistent || !fixture.m_removed.isEmpty()
+    if (!replaced || !consistent || !fixture.m_vols.isEmpty()
         || fixture.search(QStringLiteral("new.txt"), 8).size() != 1)
         return false;
     {
@@ -1551,6 +1609,67 @@ bool FileIndexer::directorySelftest()
     return available && coverage.limit && fixture.search(QStringLiteral("excluded.txt"), 8).isEmpty()
         && has(QStringLiteral("incoming.txt"), scope + "/renamed/nested/incoming.txt")
         && !fixture.indexStatus(true).contains(QStringLiteral("暂不可访问"));
+}
+
+bool FileIndexer::incrementalSelftest()
+{
+    if (!UsnIndex::journalSelftest())
+        return false;
+    const QTemporaryDir base;
+    if (!base.isValid())
+        return false;
+    const QString path = base.filePath(QStringLiteral("volumes.dat"));
+    constexpr quint64 fileId = 0x0001000000000042ull;
+    constexpr quint64 reusedId = 0x0002000000000042ull;
+    const auto image = [&](const QString& root, const QString& identity, const QString& name, quint64 checkpoint) {
+        VolumeImage result;
+        result.volume.root = root;
+        result.volume.identity = identity;
+        result.volume.method = QStringLiteral("测试卷");
+        result.volume.updated = QDateTime::currentDateTime();
+        result.volume.count = 1;
+        result.volume.journalId = 20;
+        result.volume.nextUsn = checkpoint;
+        result.arena = (root + name).toUtf8();
+        result.volume.arenaLen = result.arena.size();
+        const PackedDeepEntry entry{0, result.volume.arenaLen, quint32(root.toUtf8().size()), 0, fileId};
+        result.entries.append(reinterpret_cast<const char*>(&entry), sizeof(entry));
+        return result;
+    };
+    const auto first = image(QStringLiteral("T:/"), QStringLiteral("卷甲"), QStringLiteral("first.txt"), 100);
+    const auto second = image(QStringLiteral("U:/"), QStringLiteral("卷乙"), QStringLiteral("second.txt"), 120);
+    FileIndexer fixture;
+    if (!fixture.writeSnapshot(path, {first, second}, {}))
+        return false;
+    const auto matches = [&](const QString& query, const QString& expected) {
+        const auto hits = fixture.search(query, 8);
+        return hits.size() == 1 && hits.first().path == expected;
+    };
+    const auto a = first.volume.key();
+    const auto b = second.volume.key();
+    fixture.applyChanges(a, 110, {{reusedId, {}}});
+    if (!matches("first.txt", "T:/first.txt") || !matches("second.txt", "U:/second.txt"))
+        return false;
+    const QHash<quint64, FileEntry> rename{{fileId, {"renamed.txt", "U:/renamed.txt", false}}};
+    fixture.applyChanges(b, 130, rename);
+    fixture.applyChanges(b, 130, rename);
+    fixture.applyChanges(a, 125, {{fileId, {}}, {reusedId, {"new.txt", "T:/new.txt", false}}});
+    if (fixture.deepCount() != 2 || !matches("new.txt", "T:/new.txt") || !matches("renamed.txt", "U:/renamed.txt")
+        || !fixture.search("second.txt", 8).isEmpty())
+        return false;
+
+    const auto swapped = image(QStringLiteral("T:/"), QStringLiteral("卷丙"), QStringLiteral("swapped.txt"), 200);
+    if (!fixture.writeSnapshot(path, {swapped, second}, {b}) || !matches("swapped.txt", "T:/swapped.txt")
+        || !matches("renamed.txt", "U:/renamed.txt") || fixture.m_vols.contains(a)
+        || fixture.m_vols.value(b).nextUsn != 130)
+        return false;
+    fixture.unmapSnapshot();
+    fixture.resetDelta();
+    if (!fixture.mapSnapshot(path) || fixture.m_base.last().nextUsn != 120 || !matches("second.txt", "U:/second.txt"))
+        return false;
+    fixture.verifyCachedVolumes();
+    return fixture.m_snapshotNeedsRewrite && fixture.search("second.txt", 8).isEmpty()
+        && fixture.search("swapped.txt", 8).isEmpty();
 }
 
 // ---------- 快索引实时监听 ----------

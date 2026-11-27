@@ -68,6 +68,7 @@ int runHotaruStartupSelftest()
     check("中文路径快照增量文件名及目录配额", FileIndexer::searchSelftest());
     check("Windows 快照替换、占用回退、重启与挂载失败恢复", FileIndexer::snapshotSelftest());
     check("目录规则、条目上限、整目录移入改名与离线恢复", FileIndexer::directorySelftest());
+    check("USN 断档、重建、卷隔离、盘符复用和重启游标", FileIndexer::incrementalSelftest());
     const auto key = QStringLiteral("Hotaru.test.") + QUuid::createUuid().toString(QUuid::Id128);
     std::vector<std::unique_ptr<QProcess>> children;
     for (int i = 0; i < 8; ++i) {
@@ -255,6 +256,28 @@ int runHotaruSearchSelftest()
         press(Qt::Key_Escape);
         check("Esc 恢复查询与更多入口的选择", input->text() == QStringLiteral("paging")
               && countFiles() == 8 && moreRow() >= 0 && list->currentRow() == moreRow());
+    }
+    if (QGuiApplication::platformName() == QLatin1String("offscreen")) {
+        window.show();
+        query(QStringLiteral("name:exact-eight-paging-00.txt"));
+        const bool before = countFiles() == 1;
+        {
+            QSettings settings(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
+            settings.setValue("index/deep", false);
+            settings.setValue("index/refreshHours", 0);
+        }
+        auto& index = FileIndexer::instance();
+        index.reindexAsync(true);
+        for (int i = 0; i < 3; ++i) {
+            QThreadPool::globalInstance()->waitForDone();
+            QCoreApplication::processEvents();
+        }
+        check("关闭深索引后自动更新当前文件查询", before && index.deepCount() == 0 && countFiles() == 0
+              && input->text() == QStringLiteral("name:exact-eight-paging-00.txt"));
+        QString error;
+        check("清缓存后磁盘快照移除", index.clearCache(&error)
+              && !QFileInfo::exists(Utils::dataDir() + "/deepindex.dat"));
+        window.hide();
     }
 
     SettingsDialog dialog;
