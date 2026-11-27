@@ -24,6 +24,7 @@
 #include <QTimer>
 #include <QPointer>
 #include <QFileInfo>
+#include <QFile>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QProcess>
@@ -65,6 +66,7 @@ int runHotaruStartupSelftest()
     check("300ms 和 250ms 边界", count({{l,1,1},{l,0,251},{l,1,551},{l,0,801}}) == 1);
     check("迁移只操作隔离的模拟注册表", Platform::autostartSelftest());
     check("中文路径快照增量文件名及目录配额", FileIndexer::searchSelftest());
+    check("Windows 快照替换、占用回退、重启与挂载失败恢复", FileIndexer::snapshotSelftest());
     const auto key = QStringLiteral("Hotaru.test.") + QUuid::createUuid().toString(QUuid::Id128);
     std::vector<std::unique_ptr<QProcess>> children;
     for (int i = 0; i < 8; ++i) {
@@ -91,6 +93,38 @@ int runHotaruSearchSelftest()
         std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
         failures += !ok;
     };
+    const auto seedFileResults = [] {
+        const QByteArray root("T:/");
+        QByteArray entries, paths;
+        const auto append = [](QByteArray& into, auto value) {
+            into.append(reinterpret_cast<const char*>(&value), sizeof(value));
+        };
+        for (quint32 i = 0; i < 48; ++i) {
+            const QByteArray name = (i < 8 ? "exact-eight-paging-" : "paging-")
+                + QByteArray::number(i).rightJustified(2, '0') + ".txt";
+            append(entries, quint32(paths.size()));
+            append(entries, quint32(root.size() + name.size()));
+            append(entries, quint32(root.size()));
+            append(entries, quint8(0));
+            append(entries, quint64(i + 1));
+            paths += root + name;
+        }
+        QByteArray snapshot("LTDI2");
+        append(snapshot, quint32(1));
+        append(snapshot, quint32(root.size()));
+        snapshot += root;
+        append(snapshot, quint64(0));
+        append(snapshot, quint64(0));
+        append(snapshot, quint32(48));
+        append(snapshot, quint32(paths.size()));
+        snapshot += entries + paths;
+        QFile file(Utils::dataDir() + "/deepindex.dat");
+        if (!file.open(QIODevice::WriteOnly) || file.write(snapshot) != snapshot.size())
+            return false;
+        file.close();
+        return FileIndexer::instance().restoreCachedSnapshot();
+    };
+    check("加载文件分页夹具", seedFileResults());
     const auto tools = SysTools::systemTools();
     AppEntry calculator;
     for (const auto& tool : tools)
@@ -185,6 +219,42 @@ int runHotaruSearchSelftest()
         QCoreApplication::processEvents();
     }
     check("旧查询的异步返回不重置当前选择", list && selected >= 0 && list->currentRow() == selected);
+
+    const auto countFiles = [&window] {
+        int count = 0;
+        for (int i = 0; i < window.resultCount(); ++i)
+            count += window.resultAt(i).kind == SearchResult::File;
+        return count;
+    };
+    const auto moreRow = [&window] {
+        for (int i = 0; i < window.resultCount(); ++i)
+            if (window.resultAt(i).target == QLatin1String("file-results:more"))
+                return i;
+        return -1;
+    };
+    const auto press = [input](int key) {
+        QKeyEvent event(QEvent::KeyPress, key, Qt::NoModifier);
+        QCoreApplication::sendEvent(input, &event);
+        QThreadPool::globalInstance()->waitForDone();
+        QCoreApplication::processEvents();
+    };
+    query(QStringLiteral("exact-eight-paging"));
+    check("恰好八条时没有更多入口", countFiles() == 8 && moreRow() < 0);
+    query(QStringLiteral("paging"));
+    check("综合搜索保留八条预览并提供更多入口", countFiles() == 8 && moreRow() >= 0);
+    if (list && moreRow() >= 0) {
+        list->setCurrentRow(moreRow());
+        press(Qt::Key_Return);
+        check("更多文件首批四十条", countFiles() == 40 && moreRow() >= 0);
+        if (moreRow() >= 0) {
+            list->setCurrentRow(moreRow());
+            press(Qt::Key_Return);
+        }
+        check("继续浏览可到末尾", countFiles() == 48 && moreRow() < 0);
+        press(Qt::Key_Escape);
+        check("Esc 恢复查询与更多入口的选择", input->text() == QStringLiteral("paging")
+              && countFiles() == 8 && moreRow() >= 0 && list->currentRow() == moreRow());
+    }
 
     SettingsDialog dialog;
     dialog.openAt(1);

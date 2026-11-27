@@ -421,13 +421,23 @@ SearchWindow::SearchWindow(QWidget* parent)
     m_apps = AppScanner::loadIndex();
     m_apps += SysTools::systemTools(); // Windows 内置面板/工具进索引
 
-    connect(&FileIndexer::instance(), &FileIndexer::indexingFinished, this,
-            [this](int total) {
-                if (isVisible() && m_input->text().trimmed().isEmpty()) {
-                    setStatus(QString("索引完成：应用 %1 · 文件 %2")
-                                        .arg(m_apps.size()).arg(total));
-                }
-            });
+    auto& index = FileIndexer::instance();
+    connect(&index, &FileIndexer::indexingStarted, this, [this] {
+        if (isVisible())
+            setStatus(FileIndexer::instance().indexStatus());
+    });
+    connect(&index, &FileIndexer::indexingFinished, this, [this](int total) {
+        if (!isVisible())
+            return;
+        setStatus(QStringLiteral("%1 · 应用 %2 · 索引条目 %3")
+                      .arg(FileIndexer::instance().indexStatus()).arg(m_apps.size()).arg(total));
+        if (!m_fileQuery.isEmpty() && halfWidth(m_input->text()).trimmed() == m_fileQuery) {
+            if (m_fileLimit)
+                m_fileLimit = kFilePageSize;
+            ++m_searchSeq;
+            startFileSearch(m_fileQuery);
+        }
+    });
 }
 
 void SearchWindow::buildUi()
@@ -622,17 +632,7 @@ void SearchWindow::buildUi()
             hide();
     });
 
-    const QSettings cfg(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
-    const int hours = cfg.value("index/refreshHours", 6).toInt();
-    if (hours > 0) {
-        m_periodicScan = new QTimer(this);
-        m_periodicScan->setInterval(hours * 3600 * 1000);
-        connect(m_periodicScan, &QTimer::timeout, this, [this] {
-            m_lastAutoScan.restart();
-            startScan(true, false);
-        });
-        m_periodicScan->start();
-    }
+
 }
 
 // 监视快捷方式所在的目录（含子目录，深度与 AppScanner::scan 一致）。
@@ -863,11 +863,12 @@ void SearchWindow::showLauncher(const char* why)
     const QRect g = s->availableGeometry();
     move(g.center().x() - width() / 2, g.top() + int(g.height() * 0.20));
     m_clipHistoryAlias.clear();
+    m_fileLimit = 0;
+    m_returnToMore = false;
     m_input->setPlaceholderText(QStringLiteral("搜索固定软件、应用、文件或网址"));
     m_input->clear(); // 再次呼出不保留上一次的搜索
     runSearch();
-    if (FileIndexer::instance().count() == 0 && FileIndexer::instance().deepCount() == 0)
-        setStatus(QStringLiteral("正在准备文件索引，应用和快捷搜索可以使用"));
+    setStatus(FileIndexer::instance().indexStatus());
     const auto pageConfig=PinnedApps::config();
     m_grid->setPage(pageConfig.rememberPage?pageConfig.lastPage:0);
     const qint64 msLayout = lap.elapsed();
@@ -1586,6 +1587,14 @@ bool SearchWindow::eventFilter(QObject* obj, QEvent* e)
         hide();
         return true;
     }
+    if (m_fileLimit && e->type() == QEvent::KeyPress &&
+        static_cast<QKeyEvent*>(e)->key() == Qt::Key_Escape &&
+        (obj == m_input || obj == m_list || obj == m_list->viewport() || obj == this) &&
+        !QApplication::activePopupWidget() && !QApplication::activeModalWidget()) {
+        if (!static_cast<QKeyEvent*>(e)->isAutoRepeat())
+            leaveFileResults();
+        return true;
+    }
     if (!m_clipHistoryAlias.isEmpty() && e->type() == QEvent::KeyPress &&
         static_cast<QKeyEvent*>(e)->key() == Qt::Key_Escape &&
         (obj == m_input || obj == m_clipHistoryBack || obj == m_list || obj == m_list->viewport() || obj == this) &&
@@ -1660,6 +1669,9 @@ bool SearchWindow::eventFilter(QObject* obj, QEvent* e)
 
 void SearchWindow::scheduleSearch()
 {
+    if (m_fileLimit)
+        m_fileLimit = kFilePageSize;
+    m_returnToMore = false;
     m_debounce->start();
 }
 
@@ -1741,10 +1753,22 @@ void SearchWindow::runSearch()
 {
     m_debounce->stop();
     ++m_searchSeq;
+    m_fileQuery.clear();
     m_results.clear();
 
     const QString q = halfWidth(m_input->text()).trimmed();
     const QString low = q.toLower();
+
+    if (m_fileLimit) {
+        m_homeScroll->hide();
+        m_pageBar->hide();
+        rebuildList();
+        if (!q.isEmpty())
+            startFileSearch(q);
+        else
+            updateFileResults({}, false, 0);
+        return;
+    }
 
     const auto clipAlias = HotaruNativeHost::clipboardSearchAlias();
     if (!m_clipHistoryAlias.isEmpty() && m_clipHistoryAlias != clipAlias) {
@@ -2138,6 +2162,7 @@ void SearchWindow::runSearch()
 // 同一时刻只允许一个在跑，跑完若期间又换了查询就用最新输入重来一次
 void SearchWindow::startFileSearch(const QString& q)
 {
+    m_fileQuery = q;
     if (m_fileSearchBusy) {
         m_pendingFileQuery = q;
         m_pendingFileSeq = m_searchSeq;
@@ -2145,75 +2170,104 @@ void SearchWindow::startFileSearch(const QString& q)
     }
     m_fileSearchBusy = true;
     const quint64 seq = m_searchSeq;
-
-    auto* watcher = new QFutureWatcher<QVector<FileEntry>>(this);
-    connect(watcher, &QFutureWatcher<QVector<FileEntry>>::finished, this,
-            [this, watcher, seq, q] {
-                const auto files = watcher->result();
+    const int limit = m_fileLimit;
+    const int previouslyShown = limit ? std::count_if(m_results.cbegin(), m_results.cend(),
+        [](const SearchResult& row) { return row.kind == SearchResult::File; }) : 0;
+    auto* watcher = new QFutureWatcher<FileIndexer::SearchPage>(this);
+    connect(watcher, &QFutureWatcher<FileIndexer::SearchPage>::finished, this,
+            [this, watcher, seq, q, previouslyShown] {
+                auto page = watcher->result();
                 watcher->deleteLater();
                 m_fileSearchBusy = false;
                 const QString current = halfWidth(m_input->text()).trimmed();
-                if (!m_pendingFileQuery.isEmpty()) {
-                    const auto pending = std::exchange(m_pendingFileQuery, QString());
-                    if (m_pendingFileSeq == m_searchSeq && current == pending)
-                        startFileSearch(pending);
-                }
-                if (seq != m_searchSeq || current != q)
-                    return;   // 查询已变，结果作废
-                if (files.isEmpty())
-                    return;
-
-                const int oldRow = m_list->currentRow();
-                const SearchResult selected = m_results.value(oldRow);
-                for (int i = m_results.size() - 1; i >= 0; --i)
-                    if (m_results[i].kind == SearchResult::Info
-                        && m_results[i].title == QStringLiteral("无匹配结果"))
-                        m_results.removeAt(i);
-                int pos = m_results.size();
-                // 插在"用搜索引擎搜索…"那条兜底行之前 = 应用/网站/工具之后。
-                // 以前是找第一条 Web 行，于是命中网站快捷方式时文件会被顶到最上面。
-                for (int i = 0; i < m_results.size(); ++i) {
-                    if (m_results[i].kind == SearchResult::Web
-                        && m_results[i].extra == QLatin1String("search-engine")) {
-                        pos = i;
-                        break;
-                    }
-                }
-                SearchResult head;
-                head.kind = SearchResult::Info;
-                head.actionable = false;
-                head.isSection = true;
-                head.title = QStringLiteral("── 文件 ──");
-                m_results.insert(pos++, head);
-                for (const FileEntry& fe : files) {
-                    SearchResult r;
-                    r.kind = SearchResult::File;
-                    r.title = fe.name;
-                    r.subtitle = fe.path;
-                    r.target = fe.path;
-                    r.icon = fe.isDir ? style()->standardIcon(QStyle::SP_DirIcon)
-                                      : Utils::cachedFileIcon(fe.path);
-                    m_results.insert(pos++, r);
-                }
-                rebuildList();
-                // 如果用户已经选了某项，后台插入文件结果时保留原来的选择。
-                // 默认选中的兜底网页可以让位给新到的首条实际结果。
-                const int first = firstActionableRow();
-                if (oldRow >= 0 && selected.actionable && !selected.isSection
-                    && selected.extra != QLatin1String("search-engine")) {
-                    for (int i = 0; i < m_results.size(); ++i) {
-                        const auto& result = m_results[i];
-                        if (result.kind == selected.kind && result.title == selected.title
-                            && result.target == selected.target && result.extra == selected.extra) {
-                            if (i != first)
-                                m_list->setCurrentRow(i);
-                            break;
-                        }
-                    }
-                }
+                const auto pending = std::exchange(m_pendingFileQuery, QString());
+                if (!pending.isEmpty() && m_pendingFileSeq == m_searchSeq && current == pending)
+                    startFileSearch(pending);
+                if (seq == m_searchSeq && current == q)
+                    updateFileResults(page.entries, page.hasMore, previouslyShown);
             });
-    watcher->setFuture(QtConcurrent::run(
-        [q]() { return FileIndexer::instance().search(q, 8, 2); }));
+    watcher->setFuture(QtConcurrent::run([q, limit] {
+        return FileIndexer::instance().searchPage(q, limit ? limit : 8, limit ? 0 : 2);
+    }));
+}
+
+void SearchWindow::updateFileResults(const QVector<FileEntry>& files, bool hasMore, int previouslyShown)
+{
+    const int oldRow = m_list->currentRow();
+    const SearchResult selected = m_results.value(oldRow);
+    m_results.erase(std::remove_if(m_results.begin(), m_results.end(), [](const SearchResult& row) {
+        return row.kind == SearchResult::File || row.extra == QLatin1String("file-section")
+            || row.target.startsWith(QLatin1String("file-results:"))
+            || (row.kind == SearchResult::Info && row.title == QStringLiteral("无匹配结果"));
+    }), m_results.end());
+    const auto where = std::find_if(m_results.cbegin(), m_results.cend(), [](const SearchResult& row) {
+        return row.kind == SearchResult::Web && row.extra == QLatin1String("search-engine");
+    });
+    int pos = int(std::distance(m_results.cbegin(), where));
+    const auto action = [this, &pos](const QString& title, const QString& target) {
+        SearchResult row;
+        row.kind = SearchResult::Command;
+        row.title = title;
+        row.target = target;
+        m_results.insert(pos++, row);
+    };
+    if (m_fileLimit)
+        action(QStringLiteral("返回综合搜索"), QStringLiteral("file-results:back"));
+    if (!files.isEmpty()) {
+        SearchResult head;
+        head.actionable = false;
+        head.isSection = true;
+        head.extra = QStringLiteral("file-section");
+        head.title = QStringLiteral("── 文件 ──");
+        m_results.insert(pos++, head);
+    } else if (m_fileLimit) {
+        SearchResult empty;
+        empty.actionable = false;
+        empty.extra = QStringLiteral("file-section");
+        empty.title = QStringLiteral("无匹配文件");
+        m_results.insert(pos++, empty);
+    }
+    const int firstFile = pos;
+    for (const FileEntry& file : files) {
+        SearchResult result;
+        result.kind = SearchResult::File;
+        result.title = file.name;
+        result.subtitle = file.path;
+        result.target = file.path;
+        result.icon = file.isDir ? style()->standardIcon(QStyle::SP_DirIcon)
+                                 : Utils::cachedFileIcon(file.path);
+        m_results.insert(pos++, result);
+    }
+    if (hasMore)
+        action(m_fileLimit ? QStringLiteral("继续加载文件") : QStringLiteral("查看更多文件"),
+               QStringLiteral("file-results:more"));
+    rebuildList();
+    if (m_fileLimit && selected.target == QLatin1String("file-results:more")
+        && previouslyShown < files.size()) {
+        m_list->setCurrentRow(firstFile + previouslyShown);
+        return;
+    }
+    if (m_fileLimit && oldRow < 0 && !files.isEmpty())
+        m_list->setCurrentRow(firstFile);
+    const bool returnToMore = std::exchange(m_returnToMore, false);
+    for (int i = 0; i < m_results.size(); ++i) {
+        const auto& result = m_results[i];
+        if ((returnToMore && result.target == QLatin1String("file-results:more"))
+            || (!returnToMore && oldRow >= 0 && selected.actionable && !selected.isSection
+                && selected.extra != QLatin1String("search-engine") && result.kind == selected.kind
+                && result.target == selected.target && result.title == selected.title && result.extra == selected.extra)) {
+            m_list->setCurrentRow(i);
+            break;
+        }
+    }
+}
+
+void SearchWindow::leaveFileResults()
+{
+    m_fileLimit = 0;
+    m_returnToMore = true;
+    runSearch();
+    m_input->setFocus();
 }
 
 // ---------- 激活 ----------
@@ -2477,7 +2531,18 @@ void SearchWindow::activateRow(int row)
         break;
     }
     case SearchResult::Command: {
-        if (r.target == QLatin1String("rescan")) {
+        if (r.target == QLatin1String("file-results:more")) {
+            if (m_fileLimit) {
+                m_fileLimit += kFilePageSize;
+                ++m_searchSeq;
+                startFileSearch(halfWidth(m_input->text()).trimmed());
+            } else {
+                m_fileLimit = kFilePageSize;
+                runSearch();
+            }
+        } else if (r.target == QLatin1String("file-results:back")) {
+            leaveFileResults();
+        } else if (r.target == QLatin1String("rescan")) {
             setStatus("正在重新扫描，完成后会自动刷新…");
             startScan(false, true);
         } else if (r.target.startsWith(QLatin1String("tool:"))) {

@@ -23,6 +23,7 @@ class QScrollArea;
 class QGridLayout;
 class LauncherGrid;
 class LauncherSkin;
+struct FileEntry;
 
 // 搜索结果条目
 struct SearchResult {
@@ -114,6 +115,8 @@ private:
     void scheduleSearch();
     void runSearch();
     void startFileSearch(const QString& q);   // 深索引搜索放到线程池，别卡输入
+    void updateFileResults(const QVector<FileEntry>& files, bool hasMore, int previouslyShown);
+    void leaveFileResults();
     void rebuildList();
     void rebuildHome();
     void refreshSkin();
@@ -177,12 +180,15 @@ private:
     QSize m_gridMinimumSize = QSize(760, 420);
     QFileSystemWatcher* m_appWatch = nullptr;   // 快捷方式目录变了就重扫应用索引
     QTimer* m_appRescan = nullptr;              // 单次防抖：一次安装会触发几十条目录变更
-    QTimer* m_periodicScan = nullptr;           // index/refreshHours 承诺的定时重扫
     QTimer* m_captureHold = nullptr;            // F1 浮层开着时推迟收起，浮层一关就补收
     QElapsedTimer m_lastAutoScan;
     WId m_prevFg = 0;        // 启动器弹出前的前台窗口（剪贴板历史要粘回给它）
     quint64 m_searchSeq = 0;      // 每次搜索递增，用于丢弃过期的异步结果
     bool m_fileSearchBusy = false;
+    static constexpr int kFilePageSize = 40;
+    int m_fileLimit = 0;
+    bool m_returnToMore = false;
+    QString m_fileQuery;
     QString m_pendingFileQuery;
     quint64 m_pendingFileSeq = 0;
 

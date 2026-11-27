@@ -88,6 +88,7 @@ private:
     QLineEdit* m_storeMirrors = nullptr;   // 拉插件时先试的这些前缀，留空=内置那两条   // 插件商店那份 index.json 的地址，留空=内置那条
     QComboBox* m_engine = nullptr;
     QCheckBox* m_deep = nullptr;
+    QLabel* m_indexStatus = nullptr;
     QSpinBox* m_maxEntries = nullptr;
     QSpinBox* m_refreshHours = nullptr;
     // 应用搜索的额外目录（config.ini 的 apps/roots）+ 往里找几层（apps/depth）

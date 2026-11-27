@@ -3,6 +3,7 @@
 
 #include <QAtomicInt>
 #include <QByteArray>
+#include <QDateTime>
 #include <QHash>
 #include <QObject>
 #include <QReadWriteLock>
@@ -12,6 +13,9 @@
 #include <QVector>
 
 #include <functional>
+
+class QSaveFile;
+class QTimer;
 
 // 快索引：常用目录（限定深度）+ 实时监听，新鲜度优先
 // 深索引：全盘文件名，快照文件 mmap，内存不占私有页
@@ -40,6 +44,11 @@ public:
         int depth = 0;
     };
 
+    struct SearchPage {
+        QVector<FileEntry> entries;
+        bool hasMore = false;
+    };
+
     static FileIndexer& instance();
 
     int count() const;
@@ -49,16 +58,22 @@ public:
     // forceDeep=true 跳过增量，直接重扫全盘快照
     void reindexAsync(bool forceDeep = false);
     bool restoreCachedSnapshot();
+    bool clearCache(QString* error);
+    QString indexStatus(bool includeVolumes = false) const;
     bool isIndexing() const { return m_running.loadRelaxed() != 0; }
     QVector<FileEntry> search(const QString& query, int limit) const;
     QVector<FileEntry> search(const QString& query, int limit, int reserveFolders) const;
+    SearchPage searchPage(const QString& query, int limit, int reserveFolders = 0) const;
     static bool searchSelftest();
+    static bool snapshotSelftest();
 
 signals:
+    void indexingStarted();
     void indexingFinished(int total);
 
 private:
     FileIndexer() = default;
+    ~FileIndexer() override;
     Q_DISABLE_COPY(FileIndexer)
 
     // 快照文件里的一个卷：数据留在映射视图内，只记偏移
@@ -79,11 +94,12 @@ private:
         quint64 nextUsn = 0;
     };
 
-    bool mapSnapshot();
+    bool mapSnapshot(const QString& path);
     void unmapSnapshot();
-    void loadUsnState();
-    void saveUsnState();
-    void rebuildDeepAll();
+    void resetDelta();
+    bool publishSnapshot(QSaveFile& file, const QString& path, const QStringList& methods);
+    void recordError(const QString& error);
+    bool rebuildDeepAll();
     DeepStatus incrementalDeep();
     bool cacheTooOld() const;
     void removeDeltaByFrn(quint64 frn);
@@ -99,6 +115,10 @@ private:
     QVector<FileEntry> m_entries;
 
     QVector<MappedVol> m_base;
+    QStringList m_methods;
+    QDateTime m_lastPublished;
+    QString m_indexError;
+    bool m_deepEnabled = true;
     QVector<VolRuntime> m_vols;
     QVector<FileDeepEntry> m_add;
     QByteArray m_addArena;
@@ -111,5 +131,6 @@ private:
     qint64 m_mapSize = 0;
 
     void* m_watchCtx = nullptr;
+    QTimer* m_refreshTimer = nullptr;
     QAtomicInt m_running {0};
 };

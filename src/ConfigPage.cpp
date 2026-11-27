@@ -1,4 +1,5 @@
 #include "ConfigPage.h"
+#include "FileIndexer.h"
 #include "BuildChannel.h"
 #include "platform/Autostart.h"
 #include "ShellMenu.h"
@@ -937,6 +938,18 @@ ConfigPage::ConfigPage(QWidget* parent)
     m_maxEntries->setSingleStep(500000);
     m_maxEntries->setGroupSeparatorShown(true);
     indexLay->addRow("索引条目上限：", m_maxEntries);
+    m_indexStatus = new QLabel(index);
+    m_indexStatus->setTextFormat(Qt::PlainText);
+    m_indexStatus->setWordWrap(true);
+    m_indexStatus->setObjectName(QStringLiteral("settingsFileIndexStatus"));
+    indexLay->addRow(m_indexStatus);
+    auto& files = FileIndexer::instance();
+    const auto updateIndexStatus = [this] {
+        m_indexStatus->setText(FileIndexer::instance().indexStatus(true));
+    };
+    connect(&files, &FileIndexer::indexingStarted, this, updateIndexStatus);
+    connect(&files, &FileIndexer::indexingFinished, this, updateIndexStatus);
+    updateIndexStatus();
 
     auto* appDirs = new QGroupBox("应用搜索的额外项目", this);
     auto* appLay = new QFormLayout(appDirs);
@@ -2116,9 +2129,14 @@ void ConfigPage::onOpenDataDir()
 
 void ConfigPage::onClearIndexCache()
 {
-    QFile::remove(Utils::dataDir() + "/deepindex.dat");
-    QFile::remove(Utils::dataDir() + "/usnstate.dat");
-    Utils::log("index cache cleared from settings");
+    QString error;
+    const bool cleared = FileIndexer::instance().clearCache(&error);
+    m_indexStatus->setText(FileIndexer::instance().indexStatus(true));
+    if (!cleared) {
+        showResult(error, true);
+        return;
+    }
+    showResult(QStringLiteral("文件索引缓存已清除，正在重新扫描。"));
     emit rescanRequested();
 }
 

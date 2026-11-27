@@ -14,6 +14,7 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QStorageInfo>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QRegularExpression>
 
@@ -243,6 +244,11 @@ FileIndexer& FileIndexer::instance()
     return inst;
 }
 
+FileIndexer::~FileIndexer()
+{
+    unmapSnapshot();
+}
+
 int FileIndexer::count() const
 {
     QReadLocker lock(&m_lock);
@@ -280,13 +286,75 @@ QVector<FileIndexer::QuickRoot> FileIndexer::quickRoots()
 bool FileIndexer::restoreCachedSnapshot()
 {
     QSettings cfg(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
-    return !m_running.loadRelaxed() && cfg.value("index/deep", true).toBool() && mapSnapshot();
+    QWriteLocker lock(&m_lock);
+    if (m_running.loadRelaxed())
+        return false;
+    m_deepEnabled = cfg.value("index/deep", true).toBool();
+    return m_deepEnabled && (m_mapView || mapSnapshot(Utils::dataDir() + "/deepindex.dat"));
+}
+
+QString FileIndexer::indexStatus(bool includeVolumes) const
+{
+    QReadLocker lock(&m_lock);
+    QStringList lines;
+    if (m_running.loadRelaxed())
+        lines << QStringLiteral("正在更新文件索引");
+    if (!m_deepEnabled)
+        lines << QStringLiteral("深索引已关闭，使用快索引");
+    else if (!m_indexError.isEmpty())
+        lines << (m_mapView ? QStringLiteral("保留上次快照") : QStringLiteral("仅快索引可用"))
+                 + QStringLiteral(" · ") + m_indexError;
+    else if (m_mapView)
+        lines << QStringLiteral("文件索引已就绪");
+    else
+        lines << QStringLiteral("深索引未就绪");
+    if (includeVolumes && m_mapView) {
+        if (m_lastPublished.isValid())
+            lines << QStringLiteral("最近成功更新 %1").arg(m_lastPublished.toString("yyyy-MM-dd HH:mm:ss"));
+        for (qsizetype i = 0; i < m_base.size(); ++i) {
+            const auto& volume = m_base[i];
+            const auto method = m_methods.value(i, volume.journalId
+                ? QStringLiteral("NTFS 快照") : QStringLiteral("快照来源待确认"));
+            lines << QStringLiteral("%1  %2  %3 条").arg(volume.root, method).arg(volume.count);
+        }
+    }
+    return lines.join('\n');
+}
+
+bool FileIndexer::clearCache(QString* error)
+{
+    QWriteLocker lock(&m_lock);
+    if (m_running.loadRelaxed()) {
+        *error = QStringLiteral("索引正在更新，请在更新结束后重试。");
+        return false;
+    }
+    const QString path = Utils::dataDir() + "/deepindex.dat";
+    unmapSnapshot();
+    QFile snapshot(path);
+    if (snapshot.exists() && !snapshot.remove()) {
+        mapSnapshot(path);
+        *error = QStringLiteral("无法清除快照：%1").arg(snapshot.errorString());
+        return false;
+    }
+    resetDelta();
+    m_methods.clear();
+    m_lastPublished = {};
+    m_indexError.clear();
+    QFile oldState(Utils::dataDir() + "/usnstate.dat");
+    if (oldState.exists() && !oldState.remove()) {
+        *error = QStringLiteral("无法清除旧游标：%1").arg(oldState.errorString());
+        return false;
+    }
+    return true;
 }
 
 void FileIndexer::reindexAsync(bool forceDeep)
 {
     if (!m_running.testAndSetRelaxed(0, 1))
         return;
+    if (m_refreshTimer)
+        m_refreshTimer->stop();
+    emit indexingStarted();
 
     auto future = QtConcurrent::run([this, forceDeep]() -> int {
         QElapsedTimer timer;
@@ -295,10 +363,20 @@ void FileIndexer::reindexAsync(bool forceDeep)
         QSettings cfg(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
         const bool deepEnabled = cfg.value("index/deep", true).toBool();
 
-        // 1) 深索引：映射磁盘上的快照（不占私有内存），启动立即可搜
         bool haveCache = false;
-        if (deepEnabled)
-            haveCache = mapSnapshot();
+        {
+            QWriteLocker lock(&m_lock);
+            m_deepEnabled = deepEnabled;
+            if (deepEnabled) {
+                haveCache = m_mapView || mapSnapshot(Utils::dataDir() + "/deepindex.dat");
+            } else {
+                unmapSnapshot();
+                resetDelta();
+                m_methods.clear();
+                m_lastPublished = {};
+                m_indexError.clear();
+            }
+        }
 
         // 2) 快索引全量
         QVector<FileEntry> quick;
@@ -318,17 +396,23 @@ void FileIndexer::reindexAsync(bool forceDeep)
             const DeepStatus st = (haveCache && !forceDeep)
                 ? incrementalDeep() : DeepStatus::NeedRebuild;
             if (st == DeepStatus::Ok) {
+                {
+                    QWriteLocker lock(&m_lock);
+                    m_indexError.clear();
+                    m_lastPublished = QDateTime::currentDateTime();
+                }
                 Utils::log(QString("deep index incremental ok in %1ms (quick=%2 deep=%3)")
-                               .arg(timer.elapsed()).arg(m_entries.size()).arg(deepCount()));
+                               .arg(timer.elapsed()).arg(count()).arg(deepCount()));
             } else if (st == DeepStatus::NoAccess && !forceDeep && !cacheTooOld()) {
+                recordError(QStringLiteral("本次未取得卷访问权限"));
                 Utils::log(QString("deep index: no admin rights, keep snapshot "
-                                   "(quick=%1 deep=%2)").arg(m_entries.size()).arg(deepCount()));
+                                   "(quick=%1 deep=%2)").arg(count()).arg(deepCount()));
             } else {
                 QElapsedTimer t2;
                 t2.start();
-                rebuildDeepAll();
-                Utils::log(QString("deep index full rebuild in %1s (quick=%2 deep=%3)")
-                               .arg(t2.elapsed() / 1000).arg(m_entries.size()).arg(deepCount()));
+                if (rebuildDeepAll())
+                    Utils::log(QString("deep index full rebuild in %1s (quick=%2 deep=%3)")
+                                   .arg(t2.elapsed() / 1000).arg(count()).arg(deepCount()));
             }
         }
 
@@ -346,19 +430,19 @@ void FileIndexer::reindexAsync(bool forceDeep)
 
     auto* watcher = new QFutureWatcher<int>(this);
     connect(watcher, &QFutureWatcher<int>::finished, this, [this, watcher] {
+        QSettings cfg(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
+        const int hours = qBound(0, cfg.value("index/refreshHours", 6).toInt(), 168);
+        if (hours > 0) {
+            if (!m_refreshTimer) {
+                m_refreshTimer = new QTimer(this);
+                m_refreshTimer->setSingleShot(true);
+                connect(m_refreshTimer, &QTimer::timeout, this, [this] { reindexAsync(); });
+            }
+            m_refreshTimer->start(hours * 3600 * 1000);
+        }
         m_running.storeRelaxed(0);
         emit indexingFinished(watcher->result());
         watcher->deleteLater();
-
-        // 定时刷新：增量路径毫秒级；无管理员权限时为一次后台全量重扫
-        QSettings cfg(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
-        const int hours = cfg.value("index/refreshHours", 6).toInt();
-        if (hours > 0) {
-            QTimer::singleShot(int(hours) * 3600 * 1000, this, [this] {
-                if (m_running.loadRelaxed() == 0)
-                    reindexAsync();
-            });
-        }
     });
     watcher->setFuture(future);
 }
@@ -380,10 +464,8 @@ void FileIndexer::unmapSnapshot()
     m_base.clear();
 }
 
-bool FileIndexer::mapSnapshot()
+bool FileIndexer::mapSnapshot(const QString& path)
 {
-    unmapSnapshot();
-    const QString path = Utils::dataDir() + "/deepindex.dat";
     HANDLE file = CreateFileW((LPCWSTR)QDir::toNativeSeparators(path).utf16(),
                               GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -428,7 +510,7 @@ bool FileIndexer::mapSnapshot()
     if (ok) {
         for (quint32 vi = 0; vi < volCount && ok; ++vi) {
             quint32 rootLen = 0;
-            if (!readU32(&rootLen) || p + rootLen > end) { ok = false; break; }
+            if (!readU32(&rootLen) || rootLen == 0 || rootLen > end - p) { ok = false; break; }
             MappedVol v;
             v.root = QString::fromUtf8(p, int(rootLen));
             p += rootLen;
@@ -436,7 +518,7 @@ bool FileIndexer::mapSnapshot()
             quint32 count = 0, arenaLen = 0;
             if (!readU32(&count) || !readU32(&arenaLen) || count > 20000000u) { ok = false; break; }
             const qint64 need = qint64(count) * kPackedEntrySize + arenaLen;
-            if (p + need > end) { ok = false; break; }
+            if (need > end - p) { ok = false; break; }
             v.entryOff = quint64(p - (const char*)view);
             v.arenaOff = v.entryOff + quint64(count) * kPackedEntrySize;
             v.count = count;
@@ -445,7 +527,7 @@ bool FileIndexer::mapSnapshot()
             base.append(v);
         }
     }
-    if (!ok) {
+    if (!ok || p != end) {
         UnmapViewOfFile(view);
         CloseHandle(mapObj);
         CloseHandle(file);
@@ -457,76 +539,59 @@ bool FileIndexer::mapSnapshot()
     m_mapView = view;
     m_mapSize = sz.QuadPart;
     m_base = base;
-    loadUsnState();
+    m_lastPublished = QFileInfo(path).lastModified();
     return true;
 }
 
 
 // ---------- 深索引：全量重建 ----------
 
-void FileIndexer::loadUsnState()
+void FileIndexer::resetDelta()
 {
-    QFile f(Utils::dataDir() + "/usnstate.dat");
-    if (!f.open(QIODevice::ReadOnly))
-        return;
-    const QByteArray all = f.readAll();
-    f.close();
-    if (all.size() < 9 || memcmp(all.constData(), "LTSU1", 5) != 0)
-        return;
-    const char* p = all.constData() + 5;
-    const char* end = all.constData() + all.size();
-    auto readU32 = [&](quint32* out) {
-        if (p + 4 > end) return false;
-        memcpy(out, p, 4); p += 4; return true;
-    };
-    auto readU64 = [&](quint64* out) {
-        if (p + 8 > end) return false;
-        memcpy(out, p, 8); p += 8; return true;
-    };
-    quint32 volCount = 0;
-    if (!readU32(&volCount) || volCount > 64)
-        return;
-    for (quint32 i = 0; i < volCount; ++i) {
-        quint32 rootLen = 0;
-        if (!readU32(&rootLen) || p + rootLen > end)
-            return;
-        const QString root = QString::fromUtf8(p, int(rootLen));
-        p += rootLen;
-        quint64 jid = 0, usn = 0;
-        if (!readU64(&jid) || !readU64(&usn))
-            return;
-        for (VolRuntime& v : m_vols) {
-            if (v.root.compare(root, Qt::CaseInsensitive) == 0) {
-                v.journalId = jid;
-                v.nextUsn = usn;
-                break;
-            }
+    m_vols.clear();
+    m_add.clear();
+    m_addArena.clear();
+    m_removed.clear();
+}
+
+void FileIndexer::recordError(const QString& error)
+{
+    QWriteLocker lock(&m_lock);
+    m_indexError = error;
+    Utils::log(QStringLiteral("文件索引刷新失败 · %1").arg(error));
+}
+
+bool FileIndexer::publishSnapshot(QSaveFile& file, const QString& path, const QStringList& methods)
+{
+    QWriteLocker lock(&m_lock);
+    const bool hadSnapshot = m_mapView != nullptr;
+    const auto lastPublished = m_lastPublished;
+    unmapSnapshot();
+    if (!file.commit()) {
+        if (hadSnapshot && mapSnapshot(path))
+            m_lastPublished = lastPublished;
+        else
+            resetDelta();
+        m_indexError = QStringLiteral("快照替换失败：%1").arg(file.errorString());
+    } else {
+        resetDelta();
+        m_methods.clear();
+        m_lastPublished = {};
+        if (mapSnapshot(path)) {
+            m_methods = methods;
+            m_indexError.clear();
+            for (qsizetype i = 0; i < m_base.size(); ++i)
+                Utils::log(QStringLiteral("文件索引发布 · %1 · %2 · %3 条")
+                               .arg(m_base[i].root, m_methods.value(i)).arg(m_base[i].count));
+            return true;
         }
+        m_indexError = QStringLiteral("新快照已保存，挂载失败");
     }
+    Utils::log(QStringLiteral("文件索引刷新失败 · %1").arg(m_indexError));
+    return false;
 }
 
-void FileIndexer::saveUsnState()
-{
-    QSaveFile f(Utils::dataDir() + "/usnstate.dat");
-    if (!f.open(QIODevice::WriteOnly))
-        return;
-    QByteArray out;
-    out.append("LTSU1", 5);
-    const auto put32 = [&out](quint32 x) { char b[4]; memcpy(b, &x, 4); out.append(b, 4); };
-    const auto put64 = [&out](quint64 x) { char b[8]; memcpy(b, &x, 8); out.append(b, 8); };
-    put32(quint32(m_vols.size()));
-    for (const VolRuntime& v : m_vols) {
-        const QByteArray rootUtf8 = v.root.toUtf8();
-        put32(quint32(rootUtf8.size()));
-        out.append(rootUtf8);
-        put64(v.journalId);
-        put64(v.nextUsn);
-    }
-    f.write(out);
-    f.commit();
-}
-
-void FileIndexer::rebuildDeepAll()
+bool FileIndexer::rebuildDeepAll()
 {
     const QStringList roots = fixedDriveRoots();
 
@@ -537,6 +602,7 @@ void FileIndexer::rebuildDeepAll()
         QByteArray arena;
         quint64 journalId = 0, nextUsn = 0;
     };
+    QStringList methods;
     QVector<FreshVol> fresh;
     fresh.reserve(roots.size());
 
@@ -558,6 +624,7 @@ void FileIndexer::rebuildDeepAll()
         }
 
         if (mftOk) {
+            methods << QStringLiteral("NTFS 枚举");
             // 由 FRN 父链组合完整路径（memoized）
             struct PathInfo { int off = -1; int len = 0; int nameLen8 = 0; bool emitFlag = false; bool done = false; };
             const int n = er.frn.size();
@@ -618,6 +685,7 @@ void FileIndexer::rebuildDeepAll()
             v.nextUsn = er.journal.nextUsn;
         } else {
             // 无管理员权限 / 非 NTFS：目录遍历回退
+            methods << QStringLiteral("目录遍历");
             walkDeepVolume(root, &v.entries, &v.arena);
         }
         v.arena.squeeze();
@@ -626,10 +694,17 @@ void FileIndexer::rebuildDeepAll()
     }
 
     // 写文件（同一 LTDI2 布局），随后映射文件并释放内存副本
-    QSaveFile f(Utils::dataDir() + "/deepindex.dat");
+    if (fresh.size() > 64 || std::any_of(fresh.cbegin(), fresh.cend(), [](const FreshVol& volume) {
+            return volume.entries.size() > 20000000 || quint64(volume.arena.size()) > UINT32_MAX;
+        })) {
+        recordError(QStringLiteral("扫描结果超出快照格式上限"));
+        return false;
+    }
+    const QString path = Utils::dataDir() + "/deepindex.dat";
+    QSaveFile f(path);
     if (!f.open(QIODevice::WriteOnly)) {
-        Utils::log("deep index: cannot write snapshot file");
-        return;
+        recordError(QStringLiteral("无法打开快照临时文件：%1").arg(f.errorString()));
+        return false;
     }
     QByteArray out;
     out.append("LTDI2", 5);
@@ -658,16 +733,11 @@ void FileIndexer::rebuildDeepAll()
         out.append(block);
         out.append(v.arena);
     }
-    f.write(out);
-    f.commit();
-
-    // 重映射文件并重置增量
-    unmapSnapshot();
-    if (!mapSnapshot()) {
-        // 映射失败（极少）：从内存副本回退为普通结构不可行，直接标记无快照
-        Utils::log("deep index: snapshot written but remap failed");
+    if (f.write(out) != out.size() || !f.flush()) {
+        recordError(QStringLiteral("快照写入失败：%1").arg(f.errorString()));
+        return false;
     }
-    saveUsnState();
+    return publishSnapshot(f, path, methods);
 }
 
 // ---------- 深索引：USN 增量 ----------
@@ -696,6 +766,7 @@ QString parentPathById(HANDLE vol, quint64 parentFrn)
 
 FileIndexer::DeepStatus FileIndexer::incrementalDeep()
 {
+    QWriteLocker lock(&m_lock);
     if (m_base.isEmpty())
         return DeepStatus::NeedRebuild;
     DeepStatus status = DeepStatus::Ok;
@@ -787,7 +858,6 @@ FileIndexer::DeepStatus FileIndexer::incrementalDeep()
         cur->nextUsn = j.nextUsn;
         Q_UNUSED(changed);
     }
-    saveUsnState();
     if (m_add.size() + m_removed.size() > 30000) {
         Utils::log("delta too large, triggering full rebuild");
         return DeepStatus::NeedRebuild;
@@ -971,11 +1041,16 @@ QVector<FileEntry> FileIndexer::search(const QString& query, int limit) const
 
 QVector<FileEntry> FileIndexer::search(const QString& query, int limit, int reserveFolders) const
 {
+    return searchPage(query, limit, reserveFolders).entries;
+}
+
+FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit, int reserveFolders) const
+{
     QVector<FileEntry> res, dirs;
     const QString q = query.trimmed();
     if (q.isEmpty() || limit <= 0)
-        return res;
-    const int cap = 2 * limit;
+        return {};
+    const int cap = 2 * (limit + 1);
 
     QReadLocker lock(&m_lock);
 
@@ -1094,7 +1169,7 @@ QVector<FileEntry> FileIndexer::search(const QString& query, int limit, int rese
     QSet<QString> seen;
     const auto emitHit = [&](FileEntry entry) {
         auto& out = entry.isDir ? dirs : res;
-        if (out.size() < limit)
+        if (out.size() <= limit)
             out.append(std::move(entry));
     };
     for (int score = 0; score < kFileBucketCount; ++score) {
@@ -1121,6 +1196,7 @@ QVector<FileEntry> FileIndexer::search(const QString& query, int limit, int rese
             }
         }
     }
+    const bool hasMore = res.size() + dirs.size() > limit;
     const auto reserved = qMin<qsizetype>(qBound(0, reserveFolders, limit), dirs.size());
     if (res.size() > limit - reserved)
         res.resize(limit - reserved);
@@ -1129,7 +1205,7 @@ QVector<FileEntry> FileIndexer::search(const QString& query, int limit, int rese
             break;
         res.append(entry);
     }
-    return res;
+    return {std::move(res), hasMore};
 }
 
 bool FileIndexer::searchSelftest()
@@ -1168,10 +1244,79 @@ bool FileIndexer::searchSelftest()
     const auto combined = fixture.search(QStringLiteral("创作"), 8, 2);
     ok = ok && combined.size() == 8 && std::any_of(combined.begin(), combined.end(),
         [](const FileEntry& entry) { return entry.isDir; });
+    const auto preview = fixture.searchPage(QStringLiteral("创作"), 8, 2);
+    const auto full = fixture.searchPage(QStringLiteral("创作"), 40);
+    ok = ok && preview.hasMore && preview.entries.size() == 8
+         && !full.hasMore && full.entries.size() == 14;
     // 测试借用内存，不交给 Windows 的映射释放接口。
     fixture.m_mapView = nullptr;
     fixture.m_base.clear();
     return ok;
+}
+
+bool FileIndexer::snapshotSelftest()
+{
+    const QTemporaryDir directory;
+    if (!directory.isValid())
+        return false;
+    const QString path = directory.filePath(QStringLiteral("fixture.dat"));
+    FileIndexer fixture;
+    const auto publish = [&](const QByteArray& name, bool valid = true) {
+        const QByteArray root("T:/");
+        const QByteArray full = root + name;
+        QByteArray data("LTDI2");
+        const auto append = [&data](const auto& value) {
+            data.append(reinterpret_cast<const char*>(&value), sizeof(value));
+        };
+        append(quint32(1));
+        append(quint32(root.size()));
+        data += root;
+        append(quint64(0));
+        append(quint64(0));
+        append(quint32(1));
+        append(quint32(full.size()));
+        append(PackedDeepEntry{0, quint32(full.size()), quint32(root.size()), 0, 1});
+        if (valid)
+            data += full;
+        QSaveFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.flush()
+            && fixture.publishSnapshot(file, path, {QStringLiteral("目录遍历")});
+    };
+    if (!publish("old.txt") || fixture.search(QStringLiteral("old.txt"), 8).size() != 1)
+        return false;
+    const auto stamp = fixture.m_lastPublished;
+    const auto native = QDir::toNativeSeparators(path);
+    const HANDLE competing = CreateFileW(reinterpret_cast<LPCWSTR>(native.utf16()),
+        GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (competing == INVALID_HANDLE_VALUE)
+        return false;
+    const bool rejected = !publish("blocked.txt");
+    CloseHandle(competing);
+    if (!rejected || fixture.m_lastPublished != stamp || fixture.m_indexError.isEmpty()
+        || fixture.search(QStringLiteral("old.txt"), 8).size() != 1)
+        return false;
+    fixture.m_removed.insert(1);
+    std::atomic<bool> consistent = true;
+    std::thread reader([&] {
+        for (int i = 0; i < 12; ++i) {
+            const auto hits = fixture.search(QStringLiteral(".txt"), 8);
+            if (!hits.isEmpty() && (hits.size() != 1 || hits.first().name != QStringLiteral("new.txt")))
+                consistent = false;
+        }
+    });
+    const bool replaced = publish("new.txt");
+    reader.join();
+    if (!replaced || !consistent || !fixture.m_removed.isEmpty()
+        || fixture.search(QStringLiteral("new.txt"), 8).size() != 1)
+        return false;
+    {
+        FileIndexer restarted;
+        if (!restarted.mapSnapshot(path) || restarted.search(QStringLiteral("new.txt"), 8).size() != 1)
+            return false;
+    }
+    return !publish("broken.txt", false) && fixture.m_mapView == nullptr
+        && fixture.m_indexError.contains(QStringLiteral("挂载失败"))
+        && publish("recovered.txt") && fixture.search(QStringLiteral("recovered.txt"), 8).size() == 1;
 }
 
 // ---------- 快索引实时监听 ----------
