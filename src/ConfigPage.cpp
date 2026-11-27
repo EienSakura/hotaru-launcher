@@ -1,5 +1,7 @@
 #include "ConfigPage.h"
 #include "FileIndexer.h"
+#include <QPlainTextEdit>
+#include <QRegularExpression>
 #include "BuildChannel.h"
 #include "platform/Autostart.h"
 #include "ShellMenu.h"
@@ -937,7 +939,20 @@ ConfigPage::ConfigPage(QWidget* parent)
     m_maxEntries->setRange(100000, 20000000);
     m_maxEntries->setSingleStep(500000);
     m_maxEntries->setGroupSeparatorShown(true);
-    indexLay->addRow("索引条目上限：", m_maxEntries);
+    indexLay->addRow("每卷深索引条目上限：", m_maxEntries);
+    m_fileRoots = new QPlainTextEdit(index);
+    m_fileRoots->setObjectName(QStringLiteral("settingsFileRoots"));
+    m_fileRoots->setMaximumHeight(72);
+    m_fileRoots->setTabChangesFocus(true);
+    m_fileRoots->setPlaceholderText(QStringLiteral("每行一个绝对路径，支持网络共享"));
+    m_fileRoots->setToolTip(QStringLiteral("显式添加的目录可位于默认排除目录下。快索引合计最多 20 万条。"));
+    indexLay->addRow(QStringLiteral("附加文件目录"), m_fileRoots);
+    m_fileExclusions = new QPlainTextEdit(index);
+    m_fileExclusions->setObjectName(QStringLiteral("settingsFileExclusions"));
+    m_fileExclusions->setMaximumHeight(54);
+    m_fileExclusions->setTabChangesFocus(true);
+    m_fileExclusions->setPlaceholderText(QStringLiteral("每行一个要额外排除的名称"));
+    indexLay->addRow(QStringLiteral("额外排除名称"), m_fileExclusions);
     m_indexStatus = new QLabel(index);
     m_indexStatus->setTextFormat(Qt::PlainText);
     m_indexStatus->setWordWrap(true);
@@ -949,6 +964,7 @@ ConfigPage::ConfigPage(QWidget* parent)
     };
     connect(&files, &FileIndexer::indexingStarted, this, updateIndexStatus);
     connect(&files, &FileIndexer::indexingFinished, this, updateIndexStatus);
+    connect(&files, &FileIndexer::directoryStatusChanged, this, updateIndexStatus);
     updateIndexStatus();
 
     auto* appDirs = new QGroupBox("应用搜索的额外项目", this);
@@ -1362,6 +1378,8 @@ ConfigPage::ConfigPage(QWidget* parent)
     for (auto* spin : {m_gridRows, m_gridColumns, m_refreshHours, m_maxEntries, m_appDepth})
         connect(spin, &QSpinBox::valueChanged, this, &ConfigPage::updateDraftStatus);
     connect(m_deep, &QCheckBox::toggled, this, &ConfigPage::updateDraftStatus);
+    for (auto* field : {m_fileRoots, m_fileExclusions})
+        connect(field, &QPlainTextEdit::textChanged, this, &ConfigPage::updateDraftStatus);
     for (auto* field : {m_capDir, m_recDir})
         connect(field, &QLineEdit::textChanged, this, &ConfigPage::updateDraftStatus);
     connect(m_appRoots->model(), &QAbstractItemModel::rowsInserted, this, &ConfigPage::updateDraftStatus);
@@ -1376,7 +1394,7 @@ ConfigPage::ConfigPage(QWidget* parent)
         // 菜单和标准弹窗继续走 Hotaru 的基础配色。
         if (qobject_cast<QPushButton*>(child) || qobject_cast<QCheckBox*>(child)
             || qobject_cast<QComboBox*>(child) || qobject_cast<QSpinBox*>(child)
-            || qobject_cast<QLineEdit*>(child))
+            || qobject_cast<QLineEdit*>(child) || qobject_cast<QPlainTextEdit*>(child))
             child->setStyle(m_controlStyle);
     }
 }
@@ -1436,6 +1454,11 @@ void ConfigPage::load()
     m_deep->setChecked(cfg.value("index/deep", true).toBool());
     m_refreshHours->setValue(cfg.value("index/refreshHours", 6).toInt());
     m_maxEntries->setValue(cfg.value("index/maxEntries", 5000000).toInt());
+    auto fileRoots = cfg.value("index/roots").toStringList();
+    for (QString& path : fileRoots)
+        path = QDir::toNativeSeparators(path);
+    m_fileRoots->setPlainText(fileRoots.join('\n'));
+    m_fileExclusions->setPlainText(cfg.value("index/exclusions").toStringList().join('\n'));
     m_appDepth->setValue(cfg.value("apps/depth", 3).toInt());
     m_appRoots->clear();
     for (const QString& r : cfg.value("apps/roots").toStringList())
@@ -1661,9 +1684,23 @@ QVariantMap ConfigPage::indexValues() const
         if (!path.isEmpty())
             roots.append(QDir::fromNativeSeparators(path));
     }
+    const auto lines = [](const QPlainTextEdit* field, bool paths) {
+        QStringList values;
+        for (const auto& raw : field->toPlainText().split('\n')) {
+            const auto value = raw.trimmed();
+            if (value.isEmpty())
+                continue;
+            const auto normalized = paths ? QDir::fromNativeSeparators(value) : value;
+            if (!values.contains(normalized, Qt::CaseInsensitive))
+                values << normalized;
+        }
+        return values;
+    };
     return {{QStringLiteral("index/deep"), m_deep->isChecked()},
             {QStringLiteral("index/maxEntries"), m_maxEntries->value()},
             {QStringLiteral("index/refreshHours"), m_refreshHours->value()},
+            {QStringLiteral("index/roots"), lines(m_fileRoots, true)},
+            {QStringLiteral("index/exclusions"), lines(m_fileExclusions, false)},
             {QStringLiteral("apps/roots"), roots},
             {QStringLiteral("apps/depth"), m_appDepth->value()}};
 }
@@ -1723,6 +1760,21 @@ void ConfigPage::applyIndex()
     if (values == m_savedIndex)
         return;
 
+    const auto fileRoots = values.value(QStringLiteral("index/roots")).toStringList();
+    static const QRegularExpression absolute(QStringLiteral(R"(^(?:[A-Za-z]:/|//[^/]+/[^/]+(?:/|$)))"));
+    if (fileRoots.size() > 48 || std::any_of(fileRoots.cbegin(), fileRoots.cend(), [&](const QString& path) {
+            return !absolute.match(path).hasMatch() || path.contains('?') || path.contains('*');
+        })) {
+        showResult(QStringLiteral("请填写磁盘或网络共享的绝对目录，最多 48 项。"), true);
+        return;
+    }
+    const auto exclusions = values.value(QStringLiteral("index/exclusions")).toStringList();
+    if (std::any_of(exclusions.cbegin(), exclusions.cend(), [](const QString& name) {
+            return name.contains('/') || name.contains('\\') || name.contains('*') || name.contains('?');
+        })) {
+        showResult(QStringLiteral("排除项请填写完整名称，可逐行添加。"), true);
+        return;
+    }
     QSettings config(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
     const auto roots = values.value(QStringLiteral("apps/roots")).toStringList();
     const auto previous = config.value(QStringLiteral("apps/roots")).toStringList();
@@ -1730,6 +1782,8 @@ void ConfigPage::applyIndex()
     for (qsizetype index = 0; !rootsChanged && index < roots.size(); ++index)
         rootsChanged = roots.at(index).compare(QDir::fromNativeSeparators(previous.at(index)), Qt::CaseInsensitive) != 0;
     const bool rescan = rootsChanged
+        || config.value(QStringLiteral("index/roots")).toStringList() != fileRoots
+        || config.value(QStringLiteral("index/exclusions")).toStringList() != exclusions
         || config.value(QStringLiteral("apps/depth"), 3).toInt() != m_appDepth->value()
         || config.value(QStringLiteral("index/deep"), true).toBool() != m_deep->isChecked()
         || config.value(QStringLiteral("index/maxEntries"), 5000000).toInt() != m_maxEntries->value()

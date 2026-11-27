@@ -42,6 +42,7 @@ public:
     struct QuickRoot {
         QString dir;
         int depth = 0;
+        bool explicitRoot = false;
     };
 
     struct SearchPage {
@@ -66,10 +67,12 @@ public:
     SearchPage searchPage(const QString& query, int limit, int reserveFolders = 0) const;
     static bool searchSelftest();
     static bool snapshotSelftest();
+    static bool directorySelftest();
 
 signals:
     void indexingStarted();
     void indexingFinished(int total);
+    void directoryStatusChanged();
 
 private:
     FileIndexer() = default;
@@ -99,20 +102,22 @@ private:
     void resetDelta();
     bool publishSnapshot(QSaveFile& file, const QString& path, const QStringList& methods);
     void recordError(const QString& error);
-    bool rebuildDeepAll();
-    DeepStatus incrementalDeep();
+    bool rebuildDeepAll(int limit, const QSet<QString>& exclusions);
+    DeepStatus incrementalDeep(int limit, const QSet<QString>& exclusions);
     bool cacheTooOld() const;
     void removeDeltaByFrn(quint64 frn);
     void applyUsnDelete(quint64 frn);
 
-    void startWatchers();
-    void watcherLoop(void* ctx);   // 跑在 detach 出来的监听线程上（单例活到进程结束）
-    void rebuildQuickSync();
-    void watcherApplyAdd(const QString& path);
+    void startWatchers(const QVector<QuickRoot>& roots, const QSet<QString>& exclusions);
+    void stopWatchers();
+    void watcherLoop(void* ctx);
+    void rebuildQuickSync(const QVector<QuickRoot>& roots, const QSet<QString>& exclusions);
+    void watcherApplyAdd(const QString& path, const QuickRoot& root, const QSet<QString>& exclusions);
     void watcherApplyRemove(const QString& path);
 
     mutable QReadWriteLock m_lock;
     QVector<FileEntry> m_entries;
+    QStringList m_directoryStatus;
 
     QVector<MappedVol> m_base;
     QStringList m_methods;
@@ -132,5 +137,6 @@ private:
 
     void* m_watchCtx = nullptr;
     QTimer* m_refreshTimer = nullptr;
+    bool m_pendingForce = false;
     QAtomicInt m_running {0};
 };

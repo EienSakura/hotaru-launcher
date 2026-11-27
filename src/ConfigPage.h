@@ -9,6 +9,7 @@ class QComboBox;
 class QFormLayout;
 class QGroupBox;
 class QLabel;
+class QPlainTextEdit;
 class QSpinBox;
 class QLineEdit;
 class QRadioButton;
@@ -89,6 +90,8 @@ private:
     QComboBox* m_engine = nullptr;
     QCheckBox* m_deep = nullptr;
     QLabel* m_indexStatus = nullptr;
+    QPlainTextEdit* m_fileRoots = nullptr;
+    QPlainTextEdit* m_fileExclusions = nullptr;
     QSpinBox* m_maxEntries = nullptr;
     QSpinBox* m_refreshHours = nullptr;
     // 应用搜索的额外目录（config.ini 的 apps/roots）+ 往里找几层（apps/depth）

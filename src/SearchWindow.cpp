@@ -2608,8 +2608,11 @@ void SearchWindow::activateRow(int row)
 
 void SearchWindow::startScan(bool quiet, bool forceDeep, bool sequential)
 {
-    if (!m_scanning.testAndSetRelaxed(0, 1))
+    if (!m_scanning.testAndSetRelaxed(0, 1)) {
+        if (forceDeep)
+            FileIndexer::instance().reindexAsync(true);
         return;
+    }
     auto future = QtConcurrent::run([]() -> QVector<AppEntry> {
         const auto list = AppScanner::scan();
         AppScanner::saveIndex(list);

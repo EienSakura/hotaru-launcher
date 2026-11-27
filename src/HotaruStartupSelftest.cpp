@@ -67,6 +67,7 @@ int runHotaruStartupSelftest()
     check("迁移只操作隔离的模拟注册表", Platform::autostartSelftest());
     check("中文路径快照增量文件名及目录配额", FileIndexer::searchSelftest());
     check("Windows 快照替换、占用回退、重启与挂载失败恢复", FileIndexer::snapshotSelftest());
+    check("目录规则、条目上限、整目录移入改名与离线恢复", FileIndexer::directorySelftest());
     const auto key = QStringLiteral("Hotaru.test.") + QUuid::createUuid().toString(QUuid::Id128);
     std::vector<std::unique_ptr<QProcess>> children;
     for (int i = 0; i < 8; ++i) {

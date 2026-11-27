@@ -28,6 +28,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
@@ -1316,6 +1317,8 @@ int runConfigChecks()
         auto* applyGrid = dialog.findChild<QPushButton*>("applyGrid");
         auto* depth = dialog.findChild<QSpinBox*>("settingsAppDepth");
         auto* applyIndex = dialog.findChild<QPushButton*>("applyIndex");
+        auto* fileRoots = dialog.findChild<QPlainTextEdit*>("settingsFileRoots");
+        auto* fileExclusions = dialog.findChild<QPlainTextEdit*>("settingsFileExclusions");
         auto* proxyEdit = dialog.findChild<QLineEdit*>("settingsDownloadProxy");
         auto* captures = dialog.findChild<QLineEdit*>("settingsCapturePath");
         auto* recordings = dialog.findChild<QLineEdit*>("settingsRecordingPath");
@@ -1362,6 +1365,20 @@ int runConfigChecks()
             applyIndex->click();
             applyIndex->click();
             say("应用索引只重扫一次", read("apps/depth").toInt() == depth->value() && rescans == 1, QString());
+            bool fileRules = fileRoots && fileExclusions;
+            if (fileRules) {
+                fileRoots->setPlainText(QStringLiteral("relative-folder"));
+                applyIndex->click();
+                fileRules = rescans == 1 && read("index/roots").toStringList().isEmpty();
+                fileRoots->setPlainText(QStringLiteral("T:/fixture/target\n//fixture-host/share"));
+                fileExclusions->setPlainText(QStringLiteral("sandbox-cache"));
+                applyIndex->click();
+                fileRules = fileRules && rescans == 2
+                    && read("index/roots").toStringList()
+                        == QStringList{QStringLiteral("T:/fixture/target"), QStringLiteral("//fixture-host/share")}
+                    && read("index/exclusions").toStringList() == QStringList{QStringLiteral("sandbox-cache")};
+            }
+            say("文件索引接受本地和共享路径并拒绝相对路径", fileRules, QString());
 
             auto fixture = PinnedApps::config();
             PinnedApp hidden;
