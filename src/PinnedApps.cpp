@@ -1,9 +1,11 @@
 #include "PinnedApps.h"
 
 #include "Utils.h"
+#include "SysTools.h"
 #include "Theme.h"
 #include "platform/Launch.h"
 #include "platform/FileMeta.h"
+#include "platform/AppsFolder.h"
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -24,10 +26,33 @@
 #include <QDateTime>
 #include <QUuid>
 #include <QSet>
+#include <QElapsedTimer>
+#include <QRegularExpression>
 
 #include <algorithm>
 
 namespace {
+
+constexpr auto systemPrefix = "system:";
+
+bool registeredApp(const QString& target, bool refresh = false)
+{
+    static thread_local QElapsedTimer checked;
+    static thread_local QSet<QString> paths;
+    if (refresh || !checked.isValid() || checked.hasExpired(5000)) {
+        paths.clear();
+        for (const auto& item : Platform::packagedApps(false))
+            paths.insert(item.launchPath.toCaseFolded());
+        checked.start();
+    }
+    return paths.contains(target.toCaseFolded());
+}
+
+AppEntry systemEntry(const QString& path)
+{
+    return path.startsWith(QLatin1String(systemPrefix))
+        ? SysTools::systemEntry(path.mid(sizeof("system:") - 1)) : AppEntry{};
+}
 
 QString str(const QJsonObject& o, const char* key)
 {
@@ -36,6 +61,9 @@ QString str(const QJsonObject& o, const char* key)
 
 QString deriveTargetType(const PinnedApp& app)
 {
+    if (PinnedApps::isAppsFolderTarget(app.targetPath)) return QStringLiteral("appsfolder");
+    if (SysTools::isSettingsTarget(app.targetPath)) return QStringLiteral("settings");
+    if (!systemEntry(app.targetPath).systemId.isEmpty()) return QStringLiteral("system");
     if (QFileInfo(app.targetPath).isDir()) return QStringLiteral("folder");
     const QString ext = QFileInfo(app.targetPath).suffix().toLower();
     if (ext == QLatin1String("lnk"))
@@ -47,6 +75,14 @@ QString deriveTargetType(const PinnedApp& app)
     if (ext == QLatin1String("exe"))
         return QStringLiteral("exe");
     return ext.isEmpty() ? QStringLiteral("file") : ext;
+}
+
+bool knownTargetType(const PinnedApp& app)
+{
+    const auto type = PinnedApps::targetType(app);
+    if (type == QLatin1String("appsfolder") || type == QLatin1String("settings") || type == QLatin1String("system"))
+        return type == deriveTargetType(app) && app.arguments.isEmpty() && app.workingDirectory.isEmpty();
+    return QStringList{"exe","lnk","bat","cmd","folder"}.contains(type);
 }
 
 QJsonObject toJson(const PinnedApp& app)
@@ -157,7 +193,7 @@ bool normalize(PinnedApps::LauncherConfig& cfg, QString* error)
         if (app.id.isEmpty() || ids.contains(app.id)) return fail(QStringLiteral("固定项 ID 为空或重复"));
         ids.insert(app.id);
         if (!app.groupId.isEmpty() && !groupIds.contains(app.groupId)) return fail(QStringLiteral("固定项所属分组不存在"));
-        if (!QStringList{"exe","lnk","bat","cmd","folder"}.contains(PinnedApps::targetType(app)))
+        if (!knownTargetType(app))
             return fail(QStringLiteral("固定项仅支持程序、快捷方式、脚本和文件夹"));
         if (app.gridRow==-1 && app.gridColumn==-1) continue;
         if (app.gridRow<0 || app.gridRow>9999 || app.gridColumn<0 || app.gridColumn>=(app.groupId.isEmpty()?cfg.gridColumns:3))
@@ -206,8 +242,7 @@ bool configFromJson(const QJsonObject& o, PinnedApps::LauncherConfig& cfg, QStri
         cfg.pinnedApps = appsFromJson(o.value(QStringLiteral("pinnedApps")).toArray());
         for (const PinnedApp& app : cfg.pinnedApps) {
             const QString type = app.targetType.isEmpty() ? deriveTargetType(app) : app.targetType;
-            if (type != QLatin1String("exe") && type != QLatin1String("lnk")
-                && type != QLatin1String("bat") && type != QLatin1String("cmd") && type != QLatin1String("folder")) {
+            if (!knownTargetType(app)) {
                 if (error)
                     *error = QStringLiteral("固定软件包含不支持的启动类型：%1").arg(type);
                 return false;
@@ -397,22 +432,48 @@ static QString normalizedPath(const QString& path)
 
 bool isPinned(const PinnedApp& app)
 {
+    const bool system = isSystemTarget(app);
     for (const auto& existing : load())
-        if (normalizedPath(existing.targetPath)==normalizedPath(app.targetPath)
+        if (system ? existing.targetPath.compare(app.targetPath, Qt::CaseInsensitive) == 0
+            : (normalizedPath(existing.targetPath)==normalizedPath(app.targetPath)
             && existing.arguments==app.arguments
-            && normalizedPath(existing.workingDirectory)==normalizedPath(app.workingDirectory)) return true;
+            && normalizedPath(existing.workingDirectory)==normalizedPath(app.workingDirectory))) return true;
     return false;
 }
 
 bool supportsTarget(const QString& path)
 {
+    if (isAppsFolderTarget(path)) return registeredApp(path);
+    if (SysTools::isSettingsTarget(path)) return true;
+    if (const auto entry = systemEntry(path); !entry.systemId.isEmpty()) return QFileInfo::exists(entry.target);
+    if (path.startsWith(QLatin1String("shell:"), Qt::CaseInsensitive)
+        || path.startsWith(QLatin1String("ms-settings:"), Qt::CaseInsensitive)
+        || path.startsWith(QLatin1String(systemPrefix), Qt::CaseInsensitive))
+        return false;
     return QFileInfo(path).isDir() || QStringList{"exe","lnk","bat","cmd"}.contains(QFileInfo(path).suffix().toLower());
+}
+
+bool isAppsFolderTarget(const QString& path)
+{
+#ifdef Q_OS_WIN
+    static const QRegularExpression syntax(QStringLiteral(R"(^shell:AppsFolder\\[A-Za-z0-9_.!{}-]+$)"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    return syntax.match(path).hasMatch();
+#else
+    return false;
+#endif
+}
+
+bool isSystemTarget(const PinnedApp& app)
+{
+    const QString type = targetType(app);
+    return type == QLatin1String("appsfolder") || type == QLatin1String("settings") || type == QLatin1String("system");
 }
 
 bool add(PinnedApp app, int row, int column, QString* error)
 {
-    if (!supportsTarget(app.targetPath)) {
-        if (error) *error=QStringLiteral("只支持程序、快捷方式、脚本和文件夹");
+    if (!supportsTarget(app.targetPath) || !knownTargetType(app)) {
+        if (error) *error=QStringLiteral("目标类型不支持或系统入口当前不可用");
         return false;
     }
     if (isPinned(app)) { if (error) *error=QStringLiteral("该启动项已固定（可能已隐藏）"); return false; }
@@ -458,6 +519,8 @@ bool createGroup(const QString& title, int row, int column, QString* error)
 
 QString revealTarget(const PinnedApp& app)
 {
+    if (isSystemTarget(app))
+        return systemEntry(app.targetPath).target;
     if (targetType(app)==QLatin1String("lnk")) {
         const auto link=Platform::shortcutInfo(app.targetPath);
         if (QFileInfo::exists(link.target)) return link.target;
@@ -465,8 +528,25 @@ QString revealTarget(const PinnedApp& app)
     return app.targetPath;
 }
 
+QString revealLabel(const PinnedApp& app)
+{
+    if (isAppsFolderTarget(app.targetPath)) return QStringLiteral("打开应用列表");
+    if (revealTarget(app).isEmpty()) return {};
+    return QStringLiteral("打开所在位置");
+}
+
+void reveal(const PinnedApp& app)
+{
+    if (isAppsFolderTarget(app.targetPath))
+        Platform::launch(QStringLiteral("shell:AppsFolder"), {}, {}, true);
+    else if (const auto target = revealTarget(app); !target.isEmpty())
+        Platform::reveal(target);
+}
+
 bool canRunAdmin(const PinnedApp& app)
 {
+    if (isSystemTarget(app))
+        return systemEntry(app.targetPath).systemId == QLatin1String("hosts") && targetExists(app);
     if (!targetExists(app)) return false;
     QString type=targetType(app);
     if (type==QLatin1String("lnk")) type=QFileInfo(Platform::shortcutInfo(app.targetPath).target).suffix().toLower();
@@ -478,6 +558,11 @@ bool launchAdmin(const PinnedApp& app, QString* error)
     if (!canRunAdmin(app)) {
         if (error) *error=QStringLiteral("该目标无法以管理员身份运行");
         return false;
+    }
+    if (isSystemTarget(app)) {
+        const bool ok = SysTools::launchAction(systemEntry(app.targetPath), true);
+        if (!ok && error) *error = QStringLiteral("管理员启动失败或已取消授权");
+        return ok;
     }
     QString path=app.targetPath,args=app.arguments,cwd=app.workingDirectory;
     if (targetType(app)==QLatin1String("lnk")) {
@@ -515,6 +600,10 @@ bool editProperties(const QString& id, QWidget* parent, QString* error)
     auto* target=field(QStringLiteral("目标路径"),found->targetPath);
     auto* args=field(QStringLiteral("启动参数"),found->arguments);
     auto* cwd=field(QStringLiteral("工作目录"),found->workingDirectory);
+    const bool system = isSystemTarget(*found);
+    target->setReadOnly(system);
+    args->setReadOnly(system);
+    cwd->setReadOnly(system);
     auto* icon=field(QStringLiteral("图标路径（留空自动提取）"),found->iconPath);
     const int rows=found->groupId.isEmpty()?cfg.gridRows:3,columns=found->groupId.isEmpty()?cfg.gridColumns:3;
     auto* page=new QSpinBox(&dialog);page->setRange(1,10000/rows);page->setValue(found->gridRow/rows+1);
@@ -532,7 +621,7 @@ bool editProperties(const QString& id, QWidget* parent, QString* error)
         auto item=std::find_if(updated.pinnedApps.begin(),updated.pinnedApps.end(),[&](const auto& a){return a.id==id;});
         if (item==updated.pinnedApps.end()) { dialog.reject();return; }
         if (title->text().trimmed().isEmpty()) {QMessageBox::warning(&dialog,QStringLiteral("名称无效"),QStringLiteral("显示名称不能为空"));return;}
-        if (!supportsTarget(target->text())) { QMessageBox::warning(&dialog,QStringLiteral("目标无效"),QStringLiteral("请选择程序、脚本或文件夹"));return; }
+        if (!system && !supportsTarget(target->text())) { QMessageBox::warning(&dialog,QStringLiteral("目标无效"),QStringLiteral("请选择程序、脚本或文件夹"));return; }
         item->title=title->text().trimmed();item->targetPath=target->text().trimmed();item->targetType.clear();
         item->targetType=targetType(*item);item->arguments=args->text();item->workingDirectory=cwd->text().trimmed();
         item->iconPath=icon->text().trimmed();item->gridRow=(page->value()-1)*rows+row->value()-1;item->gridColumn=column->value()-1;
@@ -688,13 +777,20 @@ PinnedApp fromTarget(const QString& path, int order)
     app.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     app.title = fi.completeBaseName();
     if (fi.isDir()) app.title=fi.fileName();
-    app.targetPath = QDir::toNativeSeparators(fi.absoluteFilePath());
+    app.targetPath = path;
     app.targetType = deriveTargetType(app);
+    app.sortOrder = order;
+    app.category = QStringLiteral("软件");
+    if (isSystemTarget(app)) {
+        const auto entry = systemEntry(path);
+        if (!entry.name.isEmpty()) app.title = entry.name;
+        app.iconPath = entry.target;
+        return app;
+    }
+    app.targetPath = QDir::toNativeSeparators(fi.absoluteFilePath());
     app.workingDirectory = fi.absolutePath();
     if (app.targetType==QLatin1String("lnk")) app.workingDirectory.clear();
     app.iconPath = app.targetPath;
-    app.sortOrder = order;
-    app.category = QStringLiteral("软件");
     return app;
 }
 
@@ -705,11 +801,21 @@ QString targetType(const PinnedApp& app)
 
 bool targetExists(const PinnedApp& app)
 {
+    if (isSystemTarget(app)) return supportsTarget(app.targetPath);
     return QFileInfo::exists(app.targetPath);
 }
 
 bool launch(const PinnedApp& app, QString* error)
 {
+    if (isSystemTarget(app)) {
+        const bool available = isAppsFolderTarget(app.targetPath)
+            ? registeredApp(app.targetPath, true) : targetExists(app);
+        const auto entry = systemEntry(app.targetPath);
+        const bool ok = available && knownTargetType(app) && (entry.systemId.isEmpty()
+            ? Platform::launch(app.targetPath, {}, {}, true) : SysTools::launchAction(entry));
+        if (!ok && error) *error = available ? QStringLiteral("系统入口启动失败") : QStringLiteral("系统入口当前不可用");
+        return ok;
+    }
     if (!targetExists(app)) {
         if (error)
             *error = QStringLiteral("目标不存在：%1").arg(app.targetPath);

@@ -9,6 +9,10 @@
 namespace SysTools {
 
 QVector<AppEntry> systemTools();
+void mergeInto(QVector<AppEntry>& apps);
+AppEntry systemEntry(const QString& id);
+bool isSettingsTarget(const QString& target);
+bool launchAction(const AppEntry& entry, bool admin = false);
 bool aliasMatches(const AppEntry& app, const QString& query);
 
 // 电源那两件事：搜索框里整条输入「休眠 / sleep」「关机 / shutdown」时回车直接动手。

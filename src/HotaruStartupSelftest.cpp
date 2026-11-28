@@ -1,4 +1,5 @@
 #include "platform/Autostart.h"
+#include "platform/AppsFolder.h"
 #include "platform/CtrlTap.h"
 #include "platform/ResidentLock.h"
 #include "FileIndexer.h"
@@ -139,7 +140,16 @@ int runHotaruSearchSelftest()
     AppEntry duplicate = calculator;
     duplicate.name = QStringLiteral("calc");
     duplicate.category = QStringLiteral("startmenu");
-    AppScanner::saveIndex({duplicate});
+    QVector<AppEntry> appFixture{duplicate};
+    const auto registered = Platform::packagedApps(false);
+    QString packagedTarget;
+    for (const auto& entry : registered) {
+        if (entry.launchPath.startsWith(QStringLiteral("shell:AppsFolder\\Microsoft.WindowsTerminal_"), Qt::CaseInsensitive))
+            appFixture << AppEntry{entry.name, entry.launchPath, {}, {}, {}, QStringLiteral("appsfolder")};
+        if (packagedTarget.isEmpty() && PinnedApps::isAppsFolderTarget(entry.launchPath))
+            packagedTarget = entry.launchPath;
+    }
+    AppScanner::saveIndex(appFixture);
 
     WebEntry quick;
     quick.name = QStringLiteral("我的计算器快捷搜索");
@@ -163,6 +173,64 @@ int runHotaruSearchSelftest()
         QThreadPool::globalInstance()->waitForDone();
         QCoreApplication::processEvents();
     };
+    const auto appRows = [&](const QString& word, const QString& title) {
+        query(word);
+        int count = 0;
+        for (int i = 0; i < window.resultCount(); ++i) {
+            const auto& row = window.resultAt(i);
+            if (row.kind != SearchResult::App || row.title != title) continue;
+            ++count;
+            if (word == QLatin1String("host")) window.resultAction(i, true);
+        }
+        return count;
+    };
+    check("首批系统入口按中文和英文别名可查",
+          appRows("host", "Hosts 文件") == 1 && appRows("env", "环境变量") == 1
+          && appRows("compmgmt", "计算机管理") == 1 && appRows("resmon", "资源监视器") == 1
+          && appRows("explorer", "文件资源管理器") == 1
+          && appRows("optionalfeatures", "启用或关闭 Windows 功能") == 1
+          && appRows("optional features", "可选功能") == 1
+          && appRows("defender", "Windows 安全中心") == 1 && appRows("proxy", "系统代理") == 1
+          && appRows("bluetooth", "蓝牙") == 1 && appRows("printers", "打印机和扫描仪") == 1
+          && appRows("系统剪贴板", "系统剪贴板设置") == 1);
+    if (appFixture.size() > 1)
+        check("注册的 Windows 终端使用独立别名", appRows("terminal", "Windows 终端") == 1);
+    else
+        check("本机无 Windows 终端注册项时不显示入口", appRows("terminal", "Windows 终端") == 0);
+    QVector<AppEntry> terminalFixture{{QStringLiteral("Terminal"), QStringLiteral("shell:AppsFolder\\Microsoft.WindowsTerminal_fixture!App"),
+                                       {}, {}, {}, QStringLiteral("appsfolder")}};
+    SysTools::mergeInto(terminalFixture);
+    check("Windows 终端注册条目保留原始 AUMID 并补全别名",
+          terminalFixture.first().name == QStringLiteral("Windows 终端")
+          && SysTools::aliasMatches(terminalFixture.first(), QStringLiteral("终端"))
+          && terminalFixture.first().target.endsWith(QLatin1String("fixture!App")));
+    const auto hosts = PinnedApps::fromTarget(QStringLiteral("system:hosts"));
+    const auto settings = PinnedApps::fromTarget(QStringLiteral("ms-settings:clipboard"));
+    check("Hosts 从搜索固定后保留系统动作及管理员编辑，普通文件维持原资格",
+          PinnedApps::isPinned(hosts) && PinnedApps::targetExists(hosts)
+          && PinnedApps::canRunAdmin(hosts) && !PinnedApps::add(hosts)
+          && !PinnedApps::supportsTarget(SysTools::systemEntry(QStringLiteral("hosts")).target));
+    check("设置 URI 固定并重新加载，拒绝未知 URI 和裸管理单元路径",
+          PinnedApps::add(settings) && PinnedApps::isPinned(settings) && !PinnedApps::add(settings)
+          && !PinnedApps::supportsTarget(QStringLiteral("ms-settings:unknown"))
+          && !PinnedApps::supportsTarget(SysTools::systemEntry(QStringLiteral("compmgmt.msc")).target));
+    if (!packagedTarget.isEmpty()) {
+        const auto packaged = PinnedApps::fromTarget(packagedTarget);
+        check("真实注册应用按 AUMID 固定和重载，重复固定被拦截",
+              PinnedApps::add(packaged) && PinnedApps::isPinned(packaged) && !PinnedApps::add(packaged)
+              && PinnedApps::targetExists(packaged) && PinnedApps::revealLabel(packaged) == QStringLiteral("打开应用列表"));
+    }
+    const auto missing = PinnedApps::fromTarget(QStringLiteral("shell:AppsFolder\\Hotaru.Fixture.Missing!App"));
+    auto unavailable = PinnedApps::config();
+    auto retained = missing;
+    const auto cell = PinnedApps::firstFreeCell(unavailable);
+    retained.gridRow = cell.y();
+    retained.gridColumn = cell.x();
+    unavailable.pinnedApps << retained;
+    check("缺失 AppsFolder 应用保留格位并拒绝启动",
+          !PinnedApps::supportsTarget(missing.targetPath) && PinnedApps::saveConfig(unavailable)
+          && PinnedApps::isPinned(missing) && !PinnedApps::targetExists(missing) && !PinnedApps::launch(missing));
+    check("恢复隔离固定项", PinnedApps::save({}));
     query(QStringLiteral("calc"));
     int calcRows = 0;
     bool shortcutFirst = false;

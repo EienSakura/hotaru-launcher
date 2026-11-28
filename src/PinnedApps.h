@@ -69,10 +69,14 @@ bool add(PinnedApp app, int row = -1, int column = -1, QString* error = nullptr)
 bool createGroup(const QString& title, int row, int column, QString* error = nullptr);
 bool isPinned(const PinnedApp& app);
 bool supportsTarget(const QString& path);
+bool isAppsFolderTarget(const QString& path);
+bool isSystemTarget(const PinnedApp& app);
 bool editProperties(const QString& id, QWidget* parent, QString* error = nullptr);
 bool launchAdmin(const PinnedApp& app, QString* error = nullptr);
 bool canRunAdmin(const PinnedApp& app);
 QString revealTarget(const PinnedApp& app);
+QString revealLabel(const PinnedApp& app);
+void reveal(const PinnedApp& app);
 
 PinnedApp fromTarget(const QString& path, int order = 0);
 QString targetType(const PinnedApp& app);

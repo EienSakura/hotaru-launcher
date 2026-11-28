@@ -20,11 +20,15 @@ namespace {
 //
 // ⚠️ 这份清单是 2026-10-12 重建的：原文件在事故里丢了，名字和条目按 Windows 上
 // 本来就有的那些面板重列了一遍，和你以前手调过的那份**不一定一模一样**，请过一眼删减。
-AppEntry tool(const QString& name, const QString& target, const QString& args = {})
+AppEntry tool(const QString& name, const QString& target, const QStringList& aliases = {})
 {
     AppEntry e;
     e.name = name;
     e.target = target;
+    const QString suffix = QFileInfo(target).suffix();
+    if (suffix == QLatin1String("msc") || suffix == QLatin1String("cpl")
+        || target == QLatin1String("drivers/etc/hosts"))
+        e.systemId = QFileInfo(target).fileName();
 #ifdef _WIN32
     if (!target.startsWith(QStringLiteral("ms-settings:"))) {
         static const QString system = [] {
@@ -32,12 +36,12 @@ AppEntry tool(const QString& name, const QString& target, const QString& args = 
             const UINT size = GetSystemDirectoryW(path, MAX_PATH);
             return size && size < MAX_PATH ? QString::fromWCharArray(path, size) : QString();
         }();
-        e.target = system.isEmpty() ? QString() : QDir(system).filePath(target);
+        e.target = system.isEmpty() ? QString() : QDir::cleanPath(QDir(system).filePath(target));
         if (!QFileInfo::exists(e.target))
             e.target.clear();
     }
 #endif
-    e.args = args;
+    e.aliases = aliases;
     e.category = "system";
     return e;
 }
@@ -46,7 +50,7 @@ AppEntry tool(const QString& name, const QString& target, const QString& args = 
 
 namespace SysTools {
 
-QVector<AppEntry> systemTools()
+static QVector<AppEntry> catalog()
 {
     QVector<AppEntry> v;
     // 设置页（ms-settings: 是 Windows 10/11 自带的设置应用）
@@ -62,7 +66,13 @@ QVector<AppEntry> systemTools()
       << tool(QStringLiteral("网络设置"), QStringLiteral("ms-settings:network"))
       << tool(QStringLiteral("Windows 更新"), QStringLiteral("ms-settings:windowsupdate"))
       << tool(QStringLiteral("隐私设置"), QStringLiteral("ms-settings:privacy"))
-      << tool(QStringLiteral("日期和时间"), QStringLiteral("ms-settings:dateandtime"));
+      << tool(QStringLiteral("日期和时间"), QStringLiteral("ms-settings:dateandtime"))
+      << tool(QStringLiteral("可选功能"), QStringLiteral("ms-settings:optionalfeatures"), {"optional features"})
+      << tool(QStringLiteral("Windows 安全中心"), QStringLiteral("ms-settings:windowsdefender"), {"defender", "防护中心"})
+      << tool(QStringLiteral("系统代理"), QStringLiteral("ms-settings:network-proxy"), {"windows 代理", "proxy"})
+      << tool(QStringLiteral("蓝牙"), QStringLiteral("ms-settings:bluetooth"), {"bluetooth"})
+      << tool(QStringLiteral("打印机和扫描仪"), QStringLiteral("ms-settings:printers"), {"扫描仪", "printers"})
+      << tool(QStringLiteral("系统剪贴板设置"), QStringLiteral("ms-settings:clipboard"), {"系统剪贴板", "剪贴板设置"});
 
     // 传统控制面板小程序
     v << tool(QStringLiteral("控制面板"), QStringLiteral("control.exe"))
@@ -92,16 +102,104 @@ QVector<AppEntry> systemTools()
       << tool(QStringLiteral("系统信息"), QStringLiteral("msinfo32.exe"))
       << tool(QStringLiteral("本地用户和组"), QStringLiteral("lusrmgr.msc"))
       << tool(QStringLiteral("防火墙高级安全"), QStringLiteral("wf.msc"))
-      << tool(QStringLiteral("磁盘清理"), QStringLiteral("cleanmgr.exe"));
+      << tool(QStringLiteral("磁盘清理"), QStringLiteral("cleanmgr.exe"))
+      << tool(QStringLiteral("计算机管理"), QStringLiteral("compmgmt.msc"))
+      << tool(QStringLiteral("资源监视器"), QStringLiteral("resmon.exe"))
+      << tool(QStringLiteral("文件资源管理器"), QStringLiteral("../explorer.exe"), {"资源管理器"})
+      << tool(QStringLiteral("启用或关闭 Windows 功能"), QStringLiteral("optionalfeatures.exe"), {"windows 功能"});
 
+    auto hosts = tool(QStringLiteral("Hosts 文件"), QStringLiteral("drivers/etc/hosts"), {"host", "主机映射"});
+    if (tool({}, QStringLiteral("notepad.exe")).target.isEmpty())
+        hosts.target.clear();
+    v << hosts;
+    auto environment = tool(QStringLiteral("环境变量"), QStringLiteral("SystemPropertiesAdvanced.exe"), {"env", "path"});
+    environment.systemId = QStringLiteral("environment");
+    if (environment.target.isEmpty()) {
+        environment.target = tool({}, QStringLiteral("sysdm.cpl")).target;
+        environment.args = QStringLiteral(",3");
+    }
+    environment.description = QStringLiteral("系统属性 → 高级 → 环境变量");
+    v << environment;
+    return v;
+}
+
+QVector<AppEntry> systemTools()
+{
+    auto v = catalog();
     v.erase(std::remove_if(v.begin(), v.end(), [](const AppEntry& e) { return e.target.isEmpty(); }), v.end());
     return v;
+}
+
+void mergeInto(QVector<AppEntry>& apps)
+{
+    auto tools = systemTools();
+    for (auto& app : apps) {
+        if (app.target.startsWith(QStringLiteral("shell:AppsFolder\\Microsoft.WindowsTerminal_"), Qt::CaseInsensitive)
+            || app.target.startsWith(QStringLiteral("shell:AppsFolder\\Microsoft.WindowsTerminalPreview_"), Qt::CaseInsensitive)) {
+            app.name = app.target.contains(QStringLiteral("TerminalPreview_"), Qt::CaseInsensitive)
+                ? QStringLiteral("Windows 终端预览版") : QStringLiteral("Windows 终端");
+            app.aliases = {QStringLiteral("终端"), QStringLiteral("terminal")};
+            app.category = QStringLiteral("system");
+        }
+    }
+    for (auto& tool : tools) {
+        const auto key = QDir::fromNativeSeparators(tool.target);
+        apps.erase(std::remove_if(apps.begin(), apps.end(), [&](const AppEntry& app) {
+            if (QString::compare(QDir::fromNativeSeparators(app.target), key, Qt::CaseInsensitive) != 0
+                || app.args.trimmed() != tool.args)
+                return false;
+            if (!app.name.isEmpty() && !tool.aliases.contains(app.name))
+                tool.aliases << app.name;
+            if (tool.iconFile.isEmpty())
+                tool.iconFile = app.iconFile;
+            return true;
+        }), apps.end());
+        apps << tool;
+    }
+}
+
+AppEntry systemEntry(const QString& id)
+{
+    if (id.isEmpty())
+        return {};
+    static const auto entries = catalog();
+    for (const auto& entry : entries)
+        if (entry.systemId == id)
+            return entry;
+    return {};
+}
+
+bool isSettingsTarget(const QString& target)
+{
+#ifdef _WIN32
+    if (target.startsWith(QLatin1String("ms-settings:"), Qt::CaseInsensitive)) {
+        static const auto entries = catalog();
+        for (const auto& entry : entries)
+            if (entry.target.compare(target, Qt::CaseInsensitive) == 0)
+                return true;
+    }
+#endif
+    return false;
+}
+
+bool launchAction(const AppEntry& entry, bool admin)
+{
+    if (entry.target.isEmpty() || !QFileInfo::exists(entry.target))
+        return false;
+    if (entry.systemId == QLatin1String("hosts")) {
+        const QString editor = tool({}, QStringLiteral("notepad.exe")).target;
+        const QString args = QStringLiteral("\"%1\"").arg(QDir::toNativeSeparators(entry.target));
+        return admin ? Platform::launchAsAdmin(editor, args) : Platform::launch(editor, args, {}, true);
+    }
+    return !admin && Platform::launch(entry.target, entry.args, {}, true);
 }
 
 bool aliasMatches(const AppEntry& app, const QString& query)
 {
     if (app.category != "system")
         return false;
+    if (app.aliases.contains(query, Qt::CaseInsensitive))
+        return true;
     const QFileInfo target(app.target);
     const QString name = target.completeBaseName().toLower();
     if (query == app.name.toLower() || query == name || query == target.fileName().toLower())

@@ -243,7 +243,8 @@ public:
                 }
                 drawGlyph(*p, QRectF(button.center().x() - 9, button.center().y() - 9, 18, 18), glyph);
             };
-            drawAction(false, ActionGlyph::Folder);
+            if (!PinnedApps::revealLabel(m_w->resultPinnedApp(r)).isEmpty())
+                drawAction(false, ActionGlyph::Folder);
             if (m_w->canPinResult(r)) {
                 drawAction(true, PinnedApps::isPinned(m_w->resultPinnedApp(r)) ? ActionGlyph::Check : ActionGlyph::Pin);
             }
@@ -419,7 +420,7 @@ SearchWindow::SearchWindow(QWidget* parent)
     buildUi();
     loadUsage();
     m_apps = AppScanner::loadIndex();
-    m_apps += SysTools::systemTools(); // Windows 内置面板/工具进索引
+    SysTools::mergeInto(m_apps);
 
     auto& index = FileIndexer::instance();
     connect(&index, &FileIndexer::indexingStarted, this, [this] {
@@ -1310,12 +1311,16 @@ void SearchWindow::pinnedMenu(const QString& id,const QPoint& globalPos)
         else hide();
     };
     menu.addAction(QStringLiteral("运行"),this,[invoke]{invoke(false);})->setEnabled(PinnedApps::targetExists(app));
-    if (PinnedApps::canRunAdmin(app)) menu.addAction(QStringLiteral("以管理员身份运行"),this,[invoke]{invoke(true);});
-    menu.addAction(QStringLiteral("打开所在位置"),this,[app]{Platform::reveal(PinnedApps::revealTarget(app));});
+    if (PinnedApps::canRunAdmin(app))
+        menu.addAction(app.targetPath == QLatin1String("system:hosts") ? QStringLiteral("以管理员身份编辑 Hosts")
+            : QStringLiteral("以管理员身份运行"),this,[invoke]{invoke(true);});
+    if (const auto label = PinnedApps::revealLabel(app); !label.isEmpty())
+        menu.addAction(label,this,[app]{PinnedApps::reveal(app);});
     menu.addSeparator();
     menu.addAction(QStringLiteral("重命名…"),this,[this,id]{renamePinned(id);});
     menu.addAction(QStringLiteral("属性…"),this,[this,id]{if (PinnedApps::editProperties(id,this)) runSearch();});
-    if (!PinnedApps::targetExists(app)) menu.addAction(QStringLiteral("重新定位…"),this,[this,id]{addPinnedFileOrFolder(id);});
+    if (!PinnedApps::isSystemTarget(app) && !PinnedApps::targetExists(app))
+        menu.addAction(QStringLiteral("重新定位…"),this,[this,id]{addPinnedFileOrFolder(id);});
     menu.addAction(QStringLiteral("移除"),this,[this,id] {
         QString error;if (!PinnedApps::remove(id,&error)) QMessageBox::warning(this,QStringLiteral("移除失败"),error);
         runSearch();
@@ -1326,7 +1331,10 @@ void SearchWindow::pinnedMenu(const QString& id,const QPoint& globalPos)
 PinnedApp SearchWindow::resultPinnedApp(const SearchResult& r) const
 {
     if (r.kind==SearchResult::PinnedApp) for (const auto& app:PinnedApps::load()) if (app.id==r.target) return app;
-    auto app=PinnedApps::fromTarget(r.kind==SearchResult::App && !r.extra.isEmpty()?r.extra:r.target);
+    const auto target = !r.systemId.isEmpty() ? QStringLiteral("system:") + r.systemId
+        : r.kind == SearchResult::App && !r.extra.isEmpty() ? r.extra : r.target;
+    auto app = PinnedApps::fromTarget(target);
+    if (!r.appIconPath.isEmpty() && PinnedApps::isSystemTarget(app)) app.iconPath = r.appIconPath;
     app.title=r.title;return app;
 }
 bool SearchWindow::canPinResult(const SearchResult& r) const
@@ -1344,6 +1352,10 @@ void SearchWindow::resultAction(int index,bool pin)
         if (!PinnedApps::add(app,-1,-1,&error)) QMessageBox::warning(this,QStringLiteral("固定失败"),error);
         m_list->viewport()->update();
     } else {
+        if (PinnedApps::isSystemTarget(app)) {
+            PinnedApps::reveal(app);
+            return;
+        }
         QString path=PinnedApps::revealTarget(app);
         if (result.kind==SearchResult::App && QFileInfo::exists(result.target)) path=result.target;
         Platform::reveal(path);
@@ -1561,11 +1573,13 @@ bool SearchWindow::eventFilter(QObject* obj, QEvent* e)
             if (index>=0 && index<m_results.size() && hasResultActions(m_results[index])) {
                 const auto row=m_list->visualItemRect(item);
                 pin=actionRect(row,true).contains(mouse->pos());
-                if (actionRect(row,false).contains(mouse->pos()) || (pin && canPinResult(m_results[index]))) hit=index;
+                if ((actionRect(row,false).contains(mouse->pos()) &&
+                     !PinnedApps::revealLabel(resultPinnedApp(m_results[index])).isEmpty())
+                    || (pin && canPinResult(m_results[index]))) hit=index;
             }
         }
         if (e->type()==QEvent::MouseMove) {
-            const QString hint = hit<0?QString():!pin?QStringLiteral("打开所在位置"):
+            const QString hint = hit<0?QString():!pin?PinnedApps::revealLabel(resultPinnedApp(m_results[hit])):
                 PinnedApps::isPinned(resultPinnedApp(m_results[hit]))?QStringLiteral("已固定"):QStringLiteral("固定到面板");
             static_cast<ResultDelegate*>(m_list->itemDelegate())->setActionHover(
                 hit >= 0 ? m_list->model()->index(m_list->row(item), 0) : QModelIndex(), hit >= 0 && pin, hint);
@@ -1714,7 +1728,8 @@ void SearchWindow::addItem(const SearchResult& r)
     const auto sequence=m_searchSeq;
     const auto pinned=resultPinnedApp(r);
     QString path=pinned.iconPath.isEmpty()?pinned.targetPath:pinned.iconPath;
-    if (r.kind==SearchResult::App) path=r.extra.isEmpty()?r.target:r.extra;
+    if (r.kind==SearchResult::App && !PinnedApps::isSystemTarget(pinned)) path=r.extra.isEmpty()?r.target:r.extra;
+    if (path.isEmpty() || PinnedApps::isAppsFolderTarget(path)) return;
     const qreal dpr=devicePixelRatioF();
     Utils::requestFileIcon(path,qCeil(28*dpr),this,[this,index,sequence,dpr](const QImage& image) {
         if (sequence!=m_searchSeq || index>=m_results.size() || image.isNull()) return;
@@ -2065,8 +2080,9 @@ void SearchWindow::runSearch()
                 SearchResult r;
                 r.kind = SearchResult::PinnedApp;
                 r.title = app.title;
-                r.subtitle = app.category.isEmpty()
-                    ? app.targetPath : QStringLiteral("%1 · %2").arg(app.category, app.targetPath);
+                r.subtitle = PinnedApps::targetExists(app)
+                    ? (app.category.isEmpty() ? app.targetPath : QStringLiteral("%1 · %2").arg(app.category, app.targetPath))
+                    : QStringLiteral("目标当前不可用 · %1").arg(app.targetPath);
                 r.target = app.id;
                 const QString iconPath = app.iconPath.isEmpty() ? app.targetPath : app.iconPath;
                 r.icon = Utils::cachedFileIcon(iconPath);
@@ -2110,9 +2126,11 @@ void SearchWindow::runSearch()
         SearchResult r;
         r.kind = SearchResult::App;
         r.title = a.name;
-        r.subtitle = a.target.isEmpty() ? a.lnkPath : a.target;
+        r.subtitle = !a.description.isEmpty() ? a.description : a.target.isEmpty() ? a.lnkPath : a.target;
         r.target = a.target;
         r.extra = a.lnkPath;
+        r.systemId = a.systemId;
+        r.appIconPath = a.iconFile;
         if (!a.iconFile.isEmpty())
             r.icon = QIcon(a.iconFile);
         else if (a.category == QLatin1String("system")
@@ -2502,6 +2520,18 @@ void SearchWindow::activateRow(int row)
         break;
     }
     case SearchResult::App: {
+        const auto app = resultPinnedApp(r);
+        if (PinnedApps::isSystemTarget(app)) {
+            QString error;
+            if (!PinnedApps::launch(app, &error)) {
+                setStatus(error);
+                break;
+            }
+            bumpUsage(r.target);
+            saveUsage();
+            hide();
+            break;
+        }
         // 键和排序那边同一口径：没有 .lnk 的应用用 target 记，别挤到同一个空键上
         bumpUsage(r.extra.isEmpty() ? r.target : r.extra);
         saveUsage();
@@ -2625,7 +2655,7 @@ void SearchWindow::startScan(bool quiet, bool forceDeep, bool sequential)
     auto* watcher = new QFutureWatcher<QVector<AppEntry>>(this);
     connect(watcher, &QFutureWatcher<QVector<AppEntry>>::finished, this, [this, watcher, quiet, sequential, forceDeep] {
         m_apps = watcher->result();
-        m_apps += SysTools::systemTools();
+        SysTools::mergeInto(m_apps);
         watcher->deleteLater();
         m_scanning.storeRelaxed(0);
         Utils::log(QString("scan finished: %1 apps").arg(m_apps.size()));
@@ -2727,17 +2757,28 @@ void SearchWindow::openContextMenu(const QPoint& globalPos)
         m_menu->addAction(exists?QStringLiteral("已固定"):QStringLiteral("固定到面板"),this,[this,idx]{resultAction(idx,true);})->setEnabled(!exists);
     }
     if (r.kind == SearchResult::App) {
+        const auto app = resultPinnedApp(r);
         const QString launchTarget = r.extra.isEmpty() ? r.target : r.extra;
-        const QString where = QFileInfo::exists(r.target)?r.target:r.extra;
-        m_menu->addAction(QStringLiteral("以管理员身份启动"), this, [this, launchTarget] {
+        const QString where = QFileInfo::exists(r.target)?r.target:PinnedApps::revealTarget(app);
+        if (PinnedApps::canRunAdmin(app)) m_menu->addAction(r.systemId == QLatin1String("hosts")
+                ? QStringLiteral("以管理员身份编辑 Hosts") : QStringLiteral("以管理员身份启动"), this, [this, app, launchTarget] {
+            QString error;
+            if (!PinnedApps::launchAdmin(app, &error)) {
+                setStatus(error);
+                return;
+            }
             bumpUsage(launchTarget);
             saveUsage();
             hide();
-            Platform::launchAsAdmin(launchTarget);
         });
         m_menu->addSeparator();
-        m_menu->addAction(QStringLiteral("打开所在位置"), this, [where] { Platform::reveal(where); });
-        m_menu->addAction(QStringLiteral("复制路径"), this, [where] {
+        const auto label = PinnedApps::revealLabel(app);
+        if (!label.isEmpty())
+            m_menu->addAction(label, this, [app, where] {
+                if (PinnedApps::isSystemTarget(app)) PinnedApps::reveal(app);
+                else Platform::reveal(where);
+            });
+        if (!where.isEmpty()) m_menu->addAction(QStringLiteral("复制路径"), this, [where] {
             QGuiApplication::clipboard()->setText(QDir::toNativeSeparators(where));
         });
     } else if (r.kind == SearchResult::File) {

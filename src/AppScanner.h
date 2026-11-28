@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 // 一个可启动的快捷方式（应用搜索的那份索引里的一条）
@@ -11,6 +12,9 @@ struct AppEntry {
     QString lnkPath;    // .lnk 完整路径（启动入口）
     QString iconFile;   // 缓存的 PNG 图标路径（可能为空）
     QString category;   // desktop / startmenu / system（system 只存在于内存，见 SysTools.h）
+    QStringList aliases;
+    QString systemId;
+    QString description;
 };
 
 namespace AppScanner {

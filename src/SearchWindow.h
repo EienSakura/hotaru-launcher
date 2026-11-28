@@ -46,6 +46,8 @@ struct SearchResult {
     QIcon icon;
     bool actionable = true;
     bool isSection = false;
+    QString systemId;
+    QString appIconPath;
 };
 
 class LTOOL_CORE_API SearchWindow : public QWidget {
