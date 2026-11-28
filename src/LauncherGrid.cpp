@@ -239,7 +239,13 @@ void LauncherGrid::mouseMoveEvent(QMouseEvent* e)
         updateDrag(e->pos());
     } else {
         setCursor(m_hovered>=0?Qt::PointingHandCursor:Qt::ArrowCursor);
-        setToolTip(m_hovered>=0?m_items[m_hovered].app.title+"\n"+m_items[m_hovered].app.targetPath:QString());
+        QString tooltip;
+        if (m_hovered >= 0) {
+            const auto& item = m_items[m_hovered];
+            tooltip = item.app.title + '\n' + item.app.targetPath;
+            if (!item.available) tooltip += QStringLiteral("\n目标当前不可用");
+        }
+        setToolTip(tooltip);
     }
     update();
 }

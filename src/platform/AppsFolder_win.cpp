@@ -51,14 +51,14 @@ void iconSourceOf(IShellItem* item, QString* src, int* index)
 
 } // namespace
 
-QVector<PackagedApp> packagedApps()
+QVector<PackagedApp> packagedApps(bool includeIcons)
 {
     QVector<PackagedApp> out;
     // 这道缝自己负责 COM 初始化：调用方可能是扫描线程（AppScanner::scan 里已经 CoInitializeEx 过），
     // 也可能是主线程直接问一句（判据就是这么调的）—— 不自己兜的话后者会静默列出 0 条，
     // 而 0 条长得和"这台没有打包应用"一模一样，最难查。
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const bool weOwnCom = (init == S_OK);   // S_FALSE = 本线程已初始化过，不归我们关
+    const bool weOwnCom = SUCCEEDED(init);  // S_OK 和 S_FALSE 均须配对释放本次 COM 初始化。
     IShellItem* root = nullptr;
     const HRESULT gr = SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr,
                                             IID_PPV_ARGS(&root));
@@ -118,7 +118,8 @@ QVector<PackagedApp> packagedApps()
         }
         a.aumid = a.launchPath;
         a.launchPath = QStringLiteral("shell:AppsFolder\\") + a.aumid;
-        iconSourceOf(item, &a.iconSrc, &a.iconIndex);
+        if (includeIcons)
+            iconSourceOf(item, &a.iconSrc, &a.iconIndex);
         out.append(a);
         item->Release();
     }

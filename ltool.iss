@@ -4,9 +4,14 @@
 
 #define MyAppName "Hotaru"
 #define MyAppGuid "{CF203ED4-8238-4B70-BB92-E4E7B2D3BE71}"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "Hotaru"
 #define MyAppExeName "Hotaru.exe"
+
+; 正式宿主和 Qt 依赖这些 x64 DLL。缺少时禁止生成安装器。
+#if !FileExists(SourcePath + "build\Release\msvcp140.dll") || !FileExists(SourcePath + "build\Release\msvcp140_1.dll") || !FileExists(SourcePath + "build\Release\vcruntime140.dll") || !FileExists(SourcePath + "build\Release\vcruntime140_1.dll")
+  #error "Release is missing the x64 Visual C++ runtime. Rebuild Hotaru with the Visual Studio C++ Redistributable files available."
+#endif
 
 [Setup]
 ; 衍生版使用独立标识，避免覆盖上游安装或共用卸载项。
@@ -87,11 +92,6 @@ Source: "build\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 Source: "build\Release\ltool-plugins\*.dll"; DestDir: "{app}\ltool-plugins"; Flags: ignoreversion
 #endif
 
-; VC++ 运行库（vcruntime140/msvcp140*）故意不打包：Qt6Core 等确实硬导入它们，但
-; 缺了是"进程根本起不来"，而能弹出设置页的机器一定有；ISCC 是 32 位进程，
-; System32 路径还会被重定向到 SysWOW64（那里没有 vcruntime140_1.dll）。
-; 真遇到"找不到 MSVCP140.dll"的机器，再改用 {#WinDir}\Sysnative\ 取 64 位副本。
-
 ; 老版本装出去的无用文件：Inno 不会自动删掉已经不在包里的东西，得点名清理，
 ; 否则升级完安装目录还是 90MB
 [InstallDelete]
@@ -115,9 +115,11 @@ Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeNam
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-; 仅运行写入或迁移开机启动项的短命令。常驻程序由用户从开始菜单启动。
+; 先完成开机启动项的写入或迁移，再处理完成页的启动选项。
 Filename: "{app}\{#MyAppExeName}"; Parameters: "{code:AutostartSetupArgs}"; \
     Flags: runhidden waituntilterminated
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; \
+    Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--remove-autostart"; \

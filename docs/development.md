@@ -4,7 +4,7 @@
 
 ## 技术栈与模块
 
-当前开发目标为 Windows x64，使用 C++20、Qt 6.10.2、CMake 3.24 及以上版本和 Visual Studio 2022。Qt、libarchive 和 bit7z 通过 `vcpkg.json` 清单管理。当前源码版本为 `1.1.0`，版本信息从 `ltool.iss` 读取。
+当前开发目标为 Windows x64，使用 C++20、Qt 6.10.2、CMake 3.24 及以上版本和 Visual Studio 2022。Qt、libarchive 和 bit7z 通过 `vcpkg.json` 清单管理。当前源码版本为 `1.1.1`，版本信息从 `ltool.iss` 读取。
 
 | 模块 | 职责 |
 | --- | --- |
@@ -149,6 +149,7 @@ Hotaru 新产出的插件分发包文件名统一使用小写 `hotaru-plugin-` �
 - 默认 CMake 构建与 Inno Setup 安装器均不包含工具插件，已有本地 DLL 不会因默认打包而自动收入。
 - 如需额外插件，在 CMake 显式设置 `HOTARU_BUNDLE_PLUGINS=ON` 并构建、验证。CI 手动运行的 `package_plugins` 选项默认关闭，开启后提供独立的 `Hotaru-windows-plugins-extra` 产物（DLL、清单和 SDK），主安装器仍不带插件。
 - 本地确需制作含插件安装器时，完成适配验证后再显式使用 `ISCC -DFINAL -DBUNDLE_PLUGINS ltool.iss`；常规 `ISCC -DFINAL ltool.iss` 不带插件。
+- CMake 从 Visual Studio 的可再分发目录收集 x64 Visual C++ DLL 到宿主输出目录。运行库版本应等于或高于编译工具版本，必要时用 `-DMSVC_REDIST_DIR=<运行库目录>` 指定包含 `x64/Microsoft.VC143.CRT` 的目录。Inno Setup 会检查关键 DLL，缺少时停止编译。安装后运行库位于程序目录。
 - 发布说明脚本默认只收集当前版本 `Hotaru-<版本>-setup.exe` 和校验表。仅额外传入 `--include-plugins` 才收集插件清单、SDK 和 DLL，并检查清单与 DLL 哈希一致；不自动使用本机已有插件作为发布资产。
 - 主题采用本仓库 Release 的独立 ZIP 附件分发，不另建主题仓库，不进入源码 Git、程序资源、默认安装器或额外插件包。2233娘主题包使用独立附件发布，素材权利归原作者；维护者须确认素材来源与再分发权限。主题由维护者单独上传到对应标签的 Release 草稿；CI 发布时保留独立附件并纳入 SHA-256 校验表，不从源码或本机自动收集主题。设计规范见 [主题包设计规范](theme-package.md)。
 
@@ -178,6 +179,9 @@ git diff --check
 | --- | --- |
 | `--hotarutest` | 固定项、格位、页面、分组、取消恢复、主题校验、搜索操作和设置集成。 |
 | `--cfgcheck` | 配置页面布局和配色。 |
+| `--hotarustarttest` | 启动、索引快照、按卷恢复及单实例回归。 |
+| `--hotarusearchtest` | 搜索语法、分页、异步结果、系统入口和固定目标回归。 |
+| `--searchtime [--cached] <搜索词...>` | 记录索引就绪时间、查询耗时和命中数。默认先刷新索引，`--cached` 只挂载当前数据目录里的快照。使用隔离数据目录。 |
 | `--storetest` | 插件更新决策及安装回调等原有逻辑。 |
 | `--pinyin` | 拼音搜索回归。 |
 | `--hotarupreview` | 运行Hotaru回归并输出窗口预览；配合Windows后端检查实际绘制。 |
@@ -193,12 +197,19 @@ git diff --check
 - `main` 是本项目稳定发布分支和 GitHub 默认分支，日常开发使用 `hotaru/dev`；稳定版本通过 squash 合并到 `main`。
 - 保留 `upstream` 指向 [mateo-ki/ltool](https://github.com/mateo-ki/ltool)，用于后续取回和合并更新；本项目仓库为 [EienSakura/hotaru-launcher](https://github.com/EienSakura/hotaru-launcher)。
 - 默认插件清单保留上游源并注明尚未验证适配；关于页只展示 Hotaru 信息并链接本项目仓库与发布页，在线升级隐藏并禁用。
-- Inno Setup应用名、执行文件名、安装包名和安装标识已与上游分离，CI执行文件及安装包路径同步改为Hotaru；安装器未实际安装，云端CI和独立发布尚未验收。
+- Inno Setup 的应用名、可执行文件、安装包和安装标识使用 Hotaru 的独立命名。每次发布前验证安装器、升级路径及发布产物。
 - 旧 `build/verify/` 交付脚本只保留在维护者本地，不随源码分发；开发测试直接运行项目内构建产物。
 
 产品版本只在维护者明确要求，或同意一个版本发布节点后更新，不随功能修改、构建或提交自动递增。
 
 提交消息统一使用 `feat(scope): 中文说明`，提交和推送由维护者明确授权。构建产物、个人配置、第三方皮肤素材及本地开发辅助资料不进入源码提交。
+
+### 合并与发布审查
+
+1. 刷新远端引用，记录当前 `origin/main`、`hotaru/dev` 和最近的 Hotaru 正式发布标签。用 `git ls-remote --tags origin refs/tags/v<版本号>` 核对目标标签是否已用于产品发布。若本地有同名上游标签，使用从 `origin` 单独克隆的发布工作区创建产品标签。
+2. 用 `git merge-tree --write-tree origin/main hotaru/dev` 预演合并，再用 `git diff origin/main hotaru/dev` 核对两端实际文件差异。遇到冲突时，在基于正式发布线的隔离候选中检查并保留主线已有修复。
+3. 维护者确认版本号后，更新 `ltool.iss` 的 `MyAppVersion` 与版本文档。按[发布前验收清单](development-testing.md#发布前验收)构建正式与开发渠道，检查插件 ABI、安装器和关键回归。检查待合入差异中的个人信息、构建产物和插件附件。
+4. 合入 `main` 时保留一笔 squash 提交，正文列出面向用户的主要变更，供 GitHub Release 说明生成。版本标签须与安装器版本一致，并指向审查和 CI 均通过的发布提交。
 
 ## 资料范围
 
@@ -224,4 +235,4 @@ CI 从 `tools/upstream-base.txt` 下载固定上游提交，仅用于插件版�
 
 ## 官方插件仓库
 
-仓库目录、发布、验签和本地导入说明见 [Hotaru 插件仓库](plugin-repository.md)。正式版发布后可运行 `python tools/postrelease_check.py --tag v1.1.0` 核对公开安装包摘要。
+仓库目录、发布、验签和本地导入说明见 [Hotaru 插件仓库](plugin-repository.md)。正式版发布后运行 `python tools/postrelease_check.py --tag <发布标签>` 核对公开安装包摘要。

@@ -17,6 +17,8 @@ struct JournalInfo {
     bool ok = false;
     quint64 journalId = 0;
     quint64 nextUsn = 0;
+    quint64 firstUsn = 0;
+    DWORD error = ERROR_SUCCESS;
 };
 
 // RAII 的卷句柄（\\.\C:）。禁止拷贝，出作用域自动关。
@@ -57,7 +59,7 @@ struct RawChange {
     quint32 attrs = 0;
 };
 
-bool enumVolumeMft(HANDLE vol, EnumResult& out);
+bool enumVolumeMft(HANDLE vol, EnumResult& out, bool fullReferences = false);
 JournalInfo queryJournal(HANDLE vol);
 
 // 把 $MFT 顺序读一遍，取回 want 里每个记录号的**真实大小**（sizes 与 want 同序）。
@@ -79,9 +81,17 @@ bool mftSizes(const QString& root, const QVector<quint64>& want, QVector<qint64>
 // why 填人话给界面用（界面必须说清"这次为什么慢"，别只说"扫描完成"）。
 bool mftUsable(const QString& root, QString* why = nullptr);
 
-// 读 [startUsn, endUsn) 这段变更。journalId 对不上（日志被重建过）时返回 false。
-bool readChanges(HANDLE vol, quint64 journalId, quint64 startUsn, quint64 endUsn,
-                 QVector<RawChange>& out);
+enum class ChangeState { Ready, Retry, Rebuild };
+
+struct ChangeBatch {
+    ChangeState state = ChangeState::Retry;
+    quint64 nextUsn = 0;
+    QVector<RawChange> records;
+};
+
+ChangeState checkCursor(const JournalInfo& journal, quint64 savedId, quint64 startUsn);
+ChangeBatch readChanges(HANDLE vol, const JournalInfo& journal, quint64 savedId, quint64 startUsn);
+bool journalSelftest();
 
 
 } // namespace UsnIndex

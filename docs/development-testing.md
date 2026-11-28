@@ -10,6 +10,15 @@
 
 局域网预览开发包已包含三个局域网插件，首次启动默认关闭。独立安装测试另用三个 `hotaru-plugin-` ZIP，详见[局域网实测清单](lan-preview-testing.md)（预览包内为 `LAN-TESTING.md`）。
 
+## 发布前验收
+
+- 隔离构建正式版与开发版，分别核对 `--hotaru-channel-info`。以匹配的 Qt 离屏插件运行 `--hotarustarttest`、`--hotarusearchtest`、`--hotarutest` 和 `--cfgcheck`，并检查退出码和输出。
+- 搜索测试覆盖旧快照读取、目录更新、类型与后缀筛选、更多结果、网页兜底和固定项重载。设置页核对「配置 → 搜索」的即时偏好、索引草稿、规则弹窗和分卷详情。
+- 用 `--cfgcheck --settings-surface-audit` 验证浅深色设置页和弹窗。用 `--cfgcheck --settings-chrome-only` 在 Windows 隐藏窗口核对原生命中，覆盖 100%、150% 和 200% 缩放。
+- 运行 `--cfgcheck --settings-plugin-count-audit <局域网连接 ZIP> <剪贴板共享 ZIP> <文件分享 ZIP>`。有三个原生包和一个停用第三方测试条目时，应显示总计 4、原生 3、第三方 1。移除第三方条目并重新打开关于页后，应显示 3、3、0。
+- 确认安装器包含 x64 Visual C++ 运行库。在可回滚的干净 Windows 测试环境验证未预装该运行库时的首次启动、完成页启动及静默安装行为。
+- 用上一正式版建立固定面板、快捷键、搜索索引和插件数据，再验证覆盖安装。检查设置、格位、已安装插件和索引恢复，以及安装器、可执行文件和版本标签的一致性。固定新版系统入口后回退到旧版，应保留页面、分组和格位，再升级应恢复对应启动动作。
+
 ## 插件仓库回归
 
 离屏运行 --hotarupluginrepositorytest <lan-core ZIP> <lan-clipboard ZIP> <lan-files ZIP> <ltool API v4 DLL> <测试直属 ZIP>。测试直属 DLL 由 CMake 目标 hotaru-repository-fixture 生成，再用 tools/package-plugin.ps1 以 repository-fixture 和 1.0.0 打成 ZIP。两种宿主都运行；默认使用临时密钥、模拟下载及隔离目录，不联系生产仓库。在五个参数后追加已发布的 index-v1.json 和 index-v1.sig，可验证宿主内置公钥；如需验证其他签名夹具，可在这两个文件前另传夹具公钥的十六进制值。开发版覆盖三包依赖下载、取消、超限和哈希错误，正式版覆盖正式签名夹具下载、重启及默认关闭；两版都检查本地 LAN 导入、目录回退、缓存、卸载和事务回退。

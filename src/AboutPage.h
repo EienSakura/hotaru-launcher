@@ -7,6 +7,7 @@
 class QLabel;
 class QPushButton;
 class QProgressBar;
+class QShowEvent;
 
 // 「关于」这一页说三件事：这台机器上装的是哪个版本、装在哪里、有哪些工具插件在跑；
 // 同时提供 Hotaru 仓库和发布页入口，在线升级暂未启用。
@@ -52,15 +53,20 @@ public:
     static QString updateScript(const QString& setupPath, const QString& appDir,
                                 qint64 pid, QString* err);
 
+protected:
+    void showEvent(QShowEvent* event) override;
+
 private slots:
     void updateDownloadProgress();
 
 private:
+    void refreshPluginCounts();
     void startCheck();
     void startDownload();
     void installAndRestart(bool bypassConfirm = false);
 
     QLabel* m_status = nullptr;
+    QLabel* m_pluginCounts = nullptr;
     QProgressBar* m_progress = nullptr;
     QLabel* m_progressLabel = nullptr;
     QPushButton* m_check = nullptr;

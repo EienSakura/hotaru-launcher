@@ -32,6 +32,7 @@ public:
 signals:
     // 索引相关设置变化，需要触发一次重新扫描
     void rescanRequested();
+    void searchPreferencesChanged();
     // 快捷键变更（序列字符串）
     void hotkeyChanged(const QString& sequence);
     void hotkeyCaptureActive(bool active);

@@ -608,27 +608,38 @@ int runFwWrite(const QStringList& args)
     return ok ? 0 : 1;
 }
 
-// --searchtime a b c：加载索引后逐个查询并计时（无界面），用于定位搜索框输入卡顿
-int runSearchTiming(const QStringList& queries)
+// 默认刷新索引。--cached 只挂载现有快照，可重复对同一索引测量。
+int runSearchTiming(const QStringList& queries, bool cachedOnly)
 {
-    FileIndexer::instance().reindexAsync(false);
-    QObject::connect(&FileIndexer::instance(), &FileIndexer::indexingFinished,
-                     [queries](int total) {
-                         std::fprintf(stdout, "index=%d entries\n", total);
-                         for (const QString& q : queries) {
-                             QElapsedTimer t;
-                             t.start();
-                             const auto hits = FileIndexer::instance().search(q, 8);
-                             std::fprintf(stdout, "search %-14s %7lld ms hits=%d\n",
-                                          q.toUtf8().constData(),
-                                          t.nsecsElapsed() / 1000000, int(hits.size()));
-                             for (int i = 0; i < hits.size() && i < 3; ++i)
-                                 std::fprintf(stdout, "    #%d %s\n", i + 1,
-                                              hits[i].path.toUtf8().constData());
-                         }
-                         std::fflush(stdout);
-                         QApplication::quit();
-                     });
+    QElapsedTimer startup;
+    startup.start();
+    auto& index = FileIndexer::instance();
+    const auto measure = [queries, startup, &index](int total) {
+        std::fprintf(stdout, "index=%d entries ready=%lld ms\n", total, startup.elapsed());
+        for (const QString& q : queries) {
+            QElapsedTimer timer;
+            timer.start();
+            const auto hits = index.search(q, 8);
+            std::fprintf(stdout, "search %-14s %7lld ms hits=%d\n", q.toUtf8().constData(),
+                         timer.nsecsElapsed() / 1000000, int(hits.size()));
+            for (int i = 0; i < hits.size() && i < 3; ++i)
+                std::fprintf(stdout, "    #%d %s\n", i + 1, hits[i].path.toUtf8().constData());
+        }
+        std::fflush(stdout);
+    };
+    if (cachedOnly) {
+        if (!index.restoreCachedSnapshot()) {
+            std::fprintf(stderr, "searchtime=SNAPSHOT_UNAVAILABLE\n");
+            return 2;
+        }
+        measure(index.deepCount());
+        return 0;
+    }
+    QObject::connect(&index, &FileIndexer::indexingFinished, qApp, [measure](int total) {
+        measure(total);
+        QApplication::quit();
+    });
+    index.reindexAsync(false);
     QTimer::singleShot(180000, [] { std::fprintf(stdout, "searchtime=TIMEOUT\n");
                                    QApplication::quit(); });
     return QApplication::exec();
@@ -729,6 +740,17 @@ int runDiskTiming()
 int runHotaruStartupSelftest();
 int runHotaruSearchSelftest();
 
+static bool loadOffscreenPreviewFont()
+{
+    const int fontId = QFontDatabase::addApplicationFont(
+        QDir(qEnvironmentVariable("WINDIR")).filePath(QStringLiteral("Fonts/msyh.ttc")));
+    const QStringList families = QFontDatabase::applicationFontFamilies(fontId);
+    if (families.isEmpty())
+        return false;
+    QApplication::setFont(QFont(families.first(), 9));
+    return true;
+}
+
 int main(int argc, char* argv[])
 {
     // libarchive 在 UTF-8 和窄字符之间转文件名时用的是 C 运行时 locale，而 Qt 不会去设它：
@@ -742,6 +764,9 @@ int main(int argc, char* argv[])
     }
     if (command == "--hotarusearchtest") {
         QApplication cli(argc, argv);
+        if (QGuiApplication::platformName() == QLatin1String("offscreen")
+            && !qEnvironmentVariableIsEmpty("HOTARU_SEARCH_AUDIT_DIR") && !loadOffscreenPreviewFont())
+            return 2;
         QTemporaryDir fixture;
         if (!fixture.isValid())
             return 2;
@@ -958,15 +983,6 @@ int main(int argc, char* argv[])
         }
     }
 
-    const auto loadOffscreenPreviewFont = [] {
-        const int fontId = QFontDatabase::addApplicationFont(
-            QDir(qEnvironmentVariable("WINDIR")).filePath(QStringLiteral("Fonts/msyh.ttc")));
-        const QStringList families = QFontDatabase::applicationFontFamilies(fontId);
-        if (families.isEmpty())
-            return false;
-        QApplication::setFont(QFont(families.first(), 9));
-        return true;
-    };
     if (args.contains("--hotarutest") || args.contains("--hotarupreview")) {
         if (args.contains("--hotarupreview") && QGuiApplication::platformName() == QLatin1String("offscreen"))
             loadOffscreenPreviewFont();
@@ -1191,9 +1207,10 @@ int main(int argc, char* argv[])
     if (searchTime) {
         QStringList qs = args.mid(args.indexOf("--searchtime") + 1);
         qs.removeAll("--searchtime");
+        const bool cachedOnly = qs.removeAll("--cached") > 0;
         if (qs.isEmpty())
             qs << "no" << "notepad" << "chrome" << "de" << "use";
-        return runSearchTiming(qs);
+        return runSearchTiming(qs, cachedOnly);
     }
 
     if (args.contains("--searchdump")) {

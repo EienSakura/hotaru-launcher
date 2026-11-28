@@ -7,7 +7,7 @@
 
 namespace Platform {
 
-QVector<PackagedApp> packagedApps()
+QVector<PackagedApp> packagedApps(bool)
 {
     return {};
 }

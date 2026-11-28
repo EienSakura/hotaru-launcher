@@ -1,5 +1,7 @@
 #include "BuildChannel.h"
 #include "ConfigPage.h"
+#include "FileFilters.h"
+#include "FileIndexer.h"
 #include "HotaruNativeHost.h"
 #include "HotaruPluginRepository.h"
 #include "InstallLogDialog.h"
@@ -20,6 +22,7 @@
 #include <QComboBox>
 #include <QContextMenuEvent>
 #include <QDir>
+#include <QDialogButtonBox>
 #include <QFile>
 #include <QFocusFrame>
 #include <QFrame>
@@ -28,6 +31,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
@@ -48,6 +52,7 @@
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTemporaryFile>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -467,22 +472,37 @@ int runSurfaceAudit(const QStringList& args)
         auto* addDir = window.findChild<QPushButton*>(QStringLiteral("addAppDir"));
         auto* addExe = window.findChild<QPushButton*>(QStringLiteral("addAppExe"));
         auto* remove = window.findChild<QPushButton*>(QStringLiteral("removeAppRoot"));
+        check(QStringLiteral("数据操作按钮保留间距"), openData && clearIndex
+            && clearIndex->x() - openData->geometry().right() >= 8);
+        auto* tabs = window.findChild<QTabWidget*>(QStringLiteral("cfgTabs"));
+        window.openAt(2, 2);
+        QCoreApplication::processEvents();
         check(QStringLiteral("项目列表与三个按钮保留间距"), roots && addDir && addExe && remove
             && addDir->x() - roots->geometry().right() >= 12
             && addExe->y() - addDir->geometry().bottom() >= 8
             && remove->y() - addExe->geometry().bottom() >= 8);
-        check(QStringLiteral("数据操作按钮保留间距"), openData && clearIndex
-            && clearIndex->x() - openData->geometry().right() >= 8);
-        auto* tabs = window.findChild<QTabWidget*>(QStringLiteral("cfgTabs"));
         auto* scroll = tabs ? qobject_cast<QScrollArea*>(tabs->currentWidget()) : nullptr;
-        if (scroll && roots && clearIndex) {
+        if (scroll && roots) {
+            check(QStringLiteral("搜索偏好截图"), shot(&window, QStringLiteral("search")));
+            captureCombo(&window, "settingsSearchEngine");
+            captureModal(QStringLiteral("fileFilterHelpDialog"), QStringLiteral("modal-search-filters"),
+                         [&] { click("settingsFileFilterHelp"); });
+            captureModal(QStringLiteral("fileIndexDetailsDialog"), QStringLiteral("modal-index-details"),
+                         [&] { click("settingsFileIndexDetails"); });
+            captureModal(QStringLiteral("fileRootsDialog"), QStringLiteral("modal-file-roots"),
+                         [&] { click("settingsManageFileRoots"); });
+            captureModal(QStringLiteral("fileExclusionsDialog"), QStringLiteral("modal-file-exclusions"),
+                         [&] { click("settingsManageFileExclusions"); });
             scroll->ensureWidgetVisible(roots, 16, 48);
-            check(QStringLiteral("应用搜索额外项目截图"), shot(&window, QStringLiteral("general-app-roots")));
-            scroll->ensureWidgetVisible(clearIndex);
-            check(QStringLiteral("数据与兼容设置截图"), shot(&window, QStringLiteral("general-data")));
-            scroll->verticalScrollBar()->setValue(0);
+            check(QStringLiteral("应用搜索额外项目截图"), shot(&window, QStringLiteral("search-app-roots")));
         }
-        captureCombo(&window, "settingsSearchEngine");
+        window.openAt(2, 0);
+        auto* generalScroll = tabs ? qobject_cast<QScrollArea*>(tabs->currentWidget()) : nullptr;
+        if (generalScroll && clearIndex) {
+            generalScroll->ensureWidgetVisible(clearIndex);
+            check(QStringLiteral("数据与兼容设置截图"), shot(&window, QStringLiteral("general-data")));
+            generalScroll->verticalScrollBar()->setValue(0);
+        }
         captureModal(QStringLiteral("hotkeyCaptureDialog"), QStringLiteral("modal-hotkey"),
                      [&] { click("hotkeyCaptureButton"); });
         window.openAt(2, 1);
@@ -654,6 +674,22 @@ int runChromeAudit(bool windowsBackend)
                 && hit(close->mapTo(&dialog, close->rect().center())) == HTCLIENT
                 && hit(QPoint(1, dialog.height() / 2)) == HTLEFT
                 && hit(QPoint(dialog.width() / 2, dialog.height() - 2)) == HTBOTTOM);
+        SearchWindow launcher;
+        launcher.setAttribute(Qt::WA_DontShowOnScreen);
+        launcher.show();
+        launcher.refreshLauncher();
+        const auto* searchInput = launcher.findChild<QLineEdit*>(QStringLiteral("input"));
+        const HWND launcherHwnd = reinterpret_cast<HWND>(launcher.winId());
+        bool searchHit = false;
+        if (searchInput && searchInput->isVisible()) {
+            const auto center = searchInput->mapTo(&launcher, QPoint(searchInput->width() - 18, searchInput->height() / 2));
+            const qreal scale = launcher.devicePixelRatioF();
+            POINT screen{qRound(center.x() * scale), qRound(center.y() * scale)};
+            ClientToScreen(launcherHwnd, &screen);
+            searchHit = SendMessageW(launcherHwnd, WM_NCHITTEST, 0, MAKELPARAM(screen.x, screen.y)) == HTCLIENT;
+        }
+        check("Windows 启动器句柄保持隐藏，搜索框右侧可点击",
+              !IsWindowVisible(launcherHwnd) && searchHit);
         RECT frame{};
         POINT client{0, 0};
         check("Windows 客户区从窗口外缘开始，系统标题栏没有占据额外高度",
@@ -789,6 +825,51 @@ int runChromeAudit(bool windowsBackend)
     return bad;
 }
 
+int runPluginCountAudit(const QStringList& nativePackages)
+{
+    if (QGuiApplication::platformName() != QLatin1String("offscreen") || nativePackages.isEmpty())
+        return 1;
+    QTemporaryDir compatibility;
+    if (!compatibility.isValid())
+        return 1;
+    PluginHost::setPluginDirectoryForSelftest(compatibility.path());
+    SettingsDialog window;
+    window.openAt(3);
+    window.show();
+    const auto* label = window.findChild<QLabel*>(QStringLiteral("aboutPluginCounts"));
+    int failures = 0;
+    const auto expect = [&](const char* title, int native, int thirdParty) {
+        const auto text = label ? label->text() : QString();
+        const auto wanted = QStringLiteral("总计 %1 个 · 原生插件 %2 个 · 第三方插件 %3 个")
+            .arg(native + thirdParty).arg(native).arg(thirdParty);
+        std::printf("%s %s · %s\n", text == wanted ? "PASS" : "FAIL", title, qPrintable(text));
+        failures += text != wanted;
+    };
+    expect("空插件目录", 0, 0);
+    QFile disabled(compatibility.filePath(QStringLiteral("ltool-count-fixture.dll.off")));
+    if (!disabled.open(QIODevice::WriteOnly) || disabled.write("fixture") != 7)
+        return 1;
+    disabled.close();
+    PluginHost::reload();
+    expect("第三方插件停用后仍计入安装数量", 0, 1);
+    QString error;
+    for (const auto& path : nativePackages) {
+        if (!HotaruNativeHost::importPackage(path, error)) {
+            std::printf("FAIL 原生插件夹具导入：%s\n", qPrintable(error));
+            return 1;
+        }
+    }
+    expect("当前页在原生插件清单更新后重新统计", int(nativePackages.size()), 1);
+    if (!disabled.remove())
+        return 1;
+    window.openAt(0);
+    window.openAt(3);
+    expect("返回关于页重新读取本地插件清单", int(nativePackages.size()), 0);
+    window.hide();
+    PluginHost::setPluginDirectoryForSelftest({});
+    return failures;
+}
+
 int runConfigChecks()
 {
     int bad = 0;
@@ -913,8 +994,8 @@ int runConfigChecks()
                     n << tabs->tabText(i);
             return n;
         }();
-        say("配置页正好两个 tab，顺序是 通用/外观",
-            tabNames.join(QStringLiteral(" / ")) == QStringLiteral("通用 / 外观"),
+        say("配置页的顺序是 通用/外观/搜索",
+            tabNames.join(QStringLiteral(" / ")) == QStringLiteral("通用 / 外观 / 搜索"),
             tabNames.isEmpty() ? QStringLiteral("没找到 cfgTabs 那颗 QTabWidget")
                                : tabNames.join(QStringLiteral(" / ")));
         QWidget* generalPage = tabs && tabs->count() > 0 ? tabs->widget(0) : nullptr;
@@ -943,7 +1024,7 @@ int runConfigChecks()
         }
         const auto* pinnedSection = lookPage ? lookPage->findChild<QFrame*>(QStringLiteral("pinnedSection")) : nullptr;
         say("外观页独立排列「界面」「启动器布局」「固定软件」",
-            generalGroups == groups - 2 && lookGroups == 2 && pinnedSection && laidOut.contains(pinnedSection)
+            generalGroups == groups - 6 && lookGroups == 2 && pinnedSection && laidOut.contains(pinnedSection)
                 && lookTitles == QStringList({QStringLiteral("界面"), QStringLiteral("启动器布局")}),
             QStringLiteral("通用页 %1 颗 · 外观页 %2 颗（%3）· 整页共 %4 颗")
                 .arg(generalGroups).arg(lookGroups)
@@ -1316,6 +1397,11 @@ int runConfigChecks()
         auto* applyGrid = dialog.findChild<QPushButton*>("applyGrid");
         auto* depth = dialog.findChild<QSpinBox*>("settingsAppDepth");
         auto* applyIndex = dialog.findChild<QPushButton*>("applyIndex");
+        auto* fileRoots = dialog.findChild<QPushButton*>("settingsManageFileRoots");
+        auto* fileExclusions = dialog.findChild<QPushButton*>("settingsManageFileExclusions");
+        auto* filterHelp = dialog.findChild<QPushButton*>("settingsFileFilterHelp");
+        auto* indexDetails = dialog.findChild<QPushButton*>("settingsFileIndexDetails");
+        auto* indexSummary = dialog.findChild<QLabel*>("settingsFileIndexStatus");
         auto* proxyEdit = dialog.findChild<QLineEdit*>("settingsDownloadProxy");
         auto* captures = dialog.findChild<QLineEdit*>("settingsCapturePath");
         auto* recordings = dialog.findChild<QLineEdit*>("settingsRecordingPath");
@@ -1325,6 +1411,10 @@ int runConfigChecks()
         auto* favorites = dialog.findChild<QCheckBox*>("showResidentGrid");
         auto* discard = dialog.findChild<QPushButton*>("discardSettings");
         auto* startPage = dialog.findChild<QComboBox*>("pageStart");
+        auto* filePreview = dialog.findChild<QComboBox*>("settingsFilePreview");
+        auto* webFallback = dialog.findChild<QComboBox*>("settingsWebFallback");
+        auto* defaultFileType = dialog.findChild<QComboBox*>("settingsDefaultFileType");
+        auto* enableFileFilters = dialog.findChild<QCheckBox*>("settingsEnableFileFilters");
         const bool ready = tabs && rows && columns && applyGrid && depth && applyIndex
             && proxyEdit && captures && recordings && applyPaths && openData && clearIndex
             && favorites && discard && startPage;
@@ -1351,6 +1441,33 @@ int runConfigChecks()
 
             int rescans = 0;
             QObject::connect(&dialog, &SettingsDialog::rescanRequested, &dialog, [&rescans] { ++rescans; });
+            int preferenceChanges = 0;
+            QObject::connect(&dialog, &SettingsDialog::searchPreferencesChanged, &dialog,
+                             [&preferenceChanges] { ++preferenceChanges; });
+            const auto select = [](QComboBox* combo, const QVariant& value) {
+                combo->setCurrentIndex(combo->findData(value));
+                QMetaObject::invokeMethod(combo, "activated", Q_ARG(int, combo->currentIndex()));
+            };
+            tabs->setCurrentIndex(2);
+            bool preferences = filePreview && webFallback && defaultFileType && enableFileFilters && fileRoots
+                && tabs->widget(2)->isAncestorOf(fileRoots);
+            if (preferences) {
+                preferences = filePreview->currentData().toInt() == 8 && enableFileFilters->isChecked();
+                select(filePreview, 20);
+                select(filePreview, 20);
+                select(webFallback, QStringLiteral("empty"));
+                select(defaultFileType, QStringLiteral("pic"));
+                enableFileFilters->click();
+                SettingsDialog reopened;
+                reopened.openAt(2, 2);
+                const auto* reopenedPreview = reopened.findChild<QComboBox*>("settingsFilePreview");
+                preferences = preferences && reopenedPreview && reopenedPreview->currentData().toInt() == 20
+                    && read("search/webFallback").toString() == QStringLiteral("empty")
+                    && read("search/defaultFileType").toString() == QStringLiteral("pic")
+                    && !read(QLatin1String(FileFilters::enabledKey), true).toBool()
+                    && !defaultFileType->isEnabled() && preferenceChanges == 4 && rescans == 0;
+            }
+            say("搜索偏好即时保存、重开保留且无需重扫", preferences, QString());
             const int oldDepth = read("apps/depth", 3).toInt();
             depth->setValue(oldDepth == 6 ? 5 : oldDepth + 1);
             tabs->setCurrentIndex(1);
@@ -1358,10 +1475,113 @@ int runConfigChecks()
             say("应用网格保留索引草稿，且没有重扫",
                 PinnedApps::config().gridRows == rows->value() && !applyGrid->isEnabled()
                     && read("apps/depth", 3).toInt() == oldDepth && rescans == 0, QString());
-            tabs->setCurrentIndex(0);
+            tabs->setCurrentIndex(2);
             applyIndex->click();
             applyIndex->click();
             say("应用索引只重扫一次", read("apps/depth").toInt() == depth->value() && rescans == 1, QString());
+            const auto visitModal = [&dialog](QPushButton* button, const QString& name, auto visit) {
+                if (!button) return false;
+                bool passed = false;
+                QTimer timer;
+                timer.setSingleShot(true);
+                QObject::connect(&timer, &QTimer::timeout, &dialog, [&] {
+                    auto* modal = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                    if (!modal) return;
+                    if (modal->objectName() == name) passed = visit(modal);
+                    if (modal->isVisible()) modal->reject();
+                });
+                timer.start(0);
+                button->click();
+                return passed;
+            };
+            say("指令弹窗覆盖全部类型别名、后缀和字段",
+                visitModal(filterHelp, "fileFilterHelpDialog", [](QDialog* modal) {
+                    const auto* viewer = modal->findChild<QPlainTextEdit*>();
+                    if (!viewer || !viewer->isReadOnly()) return false;
+                    const auto help = viewer->toPlainText();
+                    return std::all_of(FileFilters::options().cbegin(), FileFilters::options().cend(),
+                        [&](const auto& type) {
+                            const auto alias = QStringLiteral("%1  ·  %2").arg(type.label, type.id);
+                            return help.contains(type.pinyin.isEmpty() ? alias : alias + QStringLiteral("  ·  ") + type.pinyin);
+                        })
+                        && help.contains("ext:tar.gz") && help.contains("png|jpg|mp4")
+                        && help.contains("path:") && help.contains("name:");
+                }), QString());
+            say("设置摘要单行，详情弹窗包含完整索引状态",
+                indexSummary && !indexSummary->text().contains('\n') &&
+                visitModal(indexDetails, "fileIndexDetailsDialog", [](QDialog* modal) {
+                    const auto* viewer = modal->findChild<QPlainTextEdit*>();
+                    return viewer && viewer->isReadOnly()
+                        && viewer->toPlainText() == FileIndexer::instance().indexStatus(true);
+                }), QString());
+            const auto editRules = [&](QPushButton* button, const QString& name, const QString& invalid,
+                                       const QStringList& valid, bool save) {
+                return visitModal(button, name, [&](QDialog* modal) {
+                    auto* input = modal->findChild<QLineEdit*>("indexRuleInput");
+                    auto* add = modal->findChild<QPushButton*>("indexRuleAdd");
+                    auto* list = modal->findChild<QListWidget*>("indexRuleList");
+                    auto* remove = modal->findChild<QPushButton*>("indexRuleRemove");
+                    auto* edit = modal->findChild<QPushButton*>("indexRuleEdit");
+                    auto* box = modal->findChild<QDialogButtonBox*>();
+                    if (!input || !add || !list || !remove || !edit || !box || list->count() != 0) return false;
+                    input->setText(invalid);
+                    add->click();
+                    const auto* message = modal->findChild<QLabel*>("indexRuleMessage");
+                    const bool rejected = list->count() == 0 && message && !message->text().isEmpty();
+                    for (const auto& value : valid) {
+                        input->setText(value);
+                        add->click();
+                    }
+                    input->setText(valid.first());
+                    add->click();
+                    const bool duplicateRejected = list->count() == valid.size();
+                    input->clear();
+                    input->setText(valid.first() + QStringLiteral("-remove"));
+                    add->click();
+                    remove->click();
+                    const bool removed = list->count() == valid.size();
+                    list->setCurrentRow(0);
+                    edit->click();
+                    auto* editor = list->findChild<QLineEdit*>();
+                    bool edited = false;
+                    if (editor) {
+                        const QString original = list->item(0)->text();
+                        editor->setText(original + QStringLiteral("-edited"));
+                        QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+                        QCoreApplication::sendEvent(editor, &enter);
+                        QCoreApplication::processEvents();
+                        edited = list->item(0)->text() == original + QStringLiteral("-edited");
+                        list->item(0)->setText(original);
+                    }
+                    box->button(save ? QDialogButtonBox::Ok : QDialogButtonBox::Cancel)->click();
+                    return rejected && duplicateRejected && removed && edited && !modal->isVisible();
+                });
+            };
+            const QStringList paths{"T:/fixture/target", "//fixture-host/share"};
+            const auto rootsDialog = QStringLiteral("fileRootsDialog");
+            const bool cancelled = editRules(fileRoots, rootsDialog, "relative-folder", paths, false) && !applyIndex->isEnabled();
+            const bool rootsDraft = editRules(fileRoots, rootsDialog, "relative-folder", paths, true);
+            const bool exclusionsDraft = editRules(fileExclusions, "fileExclusionsDialog", "bad/name",
+                                                   {QStringLiteral("sandbox-cache")}, true);
+            const bool pending = applyIndex->isEnabled() && rescans == 1 && read("index/roots").toStringList().isEmpty();
+            applyIndex->click();
+            applyIndex->click();
+            say("列表校验盘符、UNC、排除名称和重复项，取消保留草稿，统一应用一次",
+                cancelled && rootsDraft && exclusionsDraft && pending && rescans == 2
+                    && read("index/roots").toStringList() == paths
+                    && read("index/exclusions").toStringList() == QStringList{QStringLiteral("sandbox-cache")}, QString());
+            const bool editedDraft = visitModal(fileRoots, rootsDialog, [](QDialog* modal) {
+                auto* list = modal->findChild<QListWidget*>("indexRuleList");
+                auto* box = modal->findChild<QDialogButtonBox*>();
+                if (!list || list->count() != 2 || !box) return false;
+                list->item(0)->setText(QStringLiteral("T:\\fixture\\draft"));
+                box->button(QDialogButtonBox::Ok)->click();
+                return !modal->isVisible();
+            });
+            const bool pendingDiscard = applyIndex->isEnabled();
+            discard->click();
+            say("放弃更改恢复已保存的索引列表", editedDraft && pendingDiscard && !applyIndex->isEnabled()
+                && read("index/roots").toStringList() == paths && rescans == 2, QString());
 
             auto fixture = PinnedApps::config();
             PinnedApp hidden;
@@ -1516,6 +1736,9 @@ int runConfigChecks()
 
 int runHotaruSettingsSelftest(const QStringList& args)
 {
+    const int pluginCount = args.indexOf(QStringLiteral("--settings-plugin-count-audit"));
+    if (pluginCount >= 0)
+        return runPluginCountAudit(args.mid(pluginCount + 1));
     const int popup = args.indexOf(QStringLiteral("--launcher-popup-audit"));
     if (popup >= 0)
         return runLauncherPopupAudit(args.value(popup + 1));

@@ -3,6 +3,7 @@
 
 #include <QAtomicInt>
 #include <QByteArray>
+#include <QDateTime>
 #include <QHash>
 #include <QObject>
 #include <QReadWriteLock>
@@ -11,7 +12,8 @@
 #include <QStringList>
 #include <QVector>
 
-#include <functional>
+class QSaveFile;
+class QTimer;
 
 // 快索引：常用目录（限定深度）+ 实时监听，新鲜度优先
 // 深索引：全盘文件名，快照文件 mmap，内存不占私有页
@@ -21,23 +23,18 @@ struct FileEntry {
     bool isDir = false;
 };
 
-// 深索引的一条：路径整体存在 arena 字节池里，nameStart 起是文件名
-struct FileDeepEntry {
-    quint32 offset = 0;
-    quint32 len = 0;
-    quint32 nameStart = 0;
-    quint8 isDir = 0;
-    quint64 frn = 0;
-};
-
 class LTOOL_CORE_API FileIndexer : public QObject {
     Q_OBJECT
 public:
-    enum class DeepStatus { Ok, NoAccess, NeedRebuild };
-
     struct QuickRoot {
         QString dir;
         int depth = 0;
+        bool explicitRoot = false;
+    };
+
+    struct SearchPage {
+        QVector<FileEntry> entries;
+        bool hasMore = false;
     };
 
     static FileIndexer& instance();
@@ -49,67 +46,111 @@ public:
     // forceDeep=true 跳过增量，直接重扫全盘快照
     void reindexAsync(bool forceDeep = false);
     bool restoreCachedSnapshot();
+    bool clearCache(QString* error);
+    QString indexStatus(bool includeVolumes = false) const;
     bool isIndexing() const { return m_running.loadRelaxed() != 0; }
     QVector<FileEntry> search(const QString& query, int limit) const;
     QVector<FileEntry> search(const QString& query, int limit, int reserveFolders) const;
+    SearchPage searchPage(const QString& query, int limit, int reserveFolders = 0) const;
+    SearchPage searchPage(const QString& query, int limit, int reserveFolders, const QString& defaultType,
+                          bool interpretFilters = true) const;
+    struct TypeExpression {
+        QString remainder;
+        QStringList types;
+    };
+    static TypeExpression typeExpression(const QString& query);
     static bool searchSelftest();
+    static bool snapshotSelftest();
+    static bool directorySelftest();
+    static bool incrementalSelftest();
 
 signals:
+    void indexingStarted();
     void indexingFinished(int total);
+    void directoryStatusChanged();
 
 private:
     FileIndexer() = default;
+    ~FileIndexer() override;
     Q_DISABLE_COPY(FileIndexer)
 
     // 快照文件里的一个卷：数据留在映射视图内，只记偏移
     struct MappedVol {
         QString root;
+        QString identity;
+        QString method;
+        QDateTime updated;
         quint64 journalId = 0;
         quint64 nextUsn = 0;
         quint64 entryOff = 0;
         quint64 arenaOff = 0;
         quint32 count = 0;
         quint32 arenaLen = 0;
+
+        QString key() const { return identity + '|' + root; }
     };
 
-    // 增量游标（usnstate.dat）
+    // 增量只保存在内存。重启从该卷快照的日志位置重放。
     struct VolRuntime {
-        QString root;
-        quint64 journalId = 0;
         quint64 nextUsn = 0;
+        QDateTime updated;
+        QHash<quint64, FileEntry> added;
+        QSet<quint64> removed;
     };
 
-    bool mapSnapshot();
-    void unmapSnapshot();
-    void loadUsnState();
-    void saveUsnState();
-    void rebuildDeepAll();
-    DeepStatus incrementalDeep();
-    bool cacheTooOld() const;
-    void removeDeltaByFrn(quint64 frn);
-    void applyUsnDelete(quint64 frn);
+    struct VolumeImage {
+        MappedVol volume;
+        QByteArray entries;
+        QByteArray arena;
+    };
 
-    void startWatchers();
-    void watcherLoop(void* ctx);   // 跑在 detach 出来的监听线程上（单例活到进程结束）
-    void rebuildQuickSync();
-    void watcherApplyAdd(const QString& path);
+    struct SyncResult {
+        bool changed = false;
+        bool live = false;
+        bool more = false;
+    };
+
+    bool mapSnapshot(const QString& path);
+    void verifyCachedVolumes();
+    void unmapSnapshot();
+    void resetDelta();
+    bool publishSnapshot(QSaveFile& file, const QString& path, const QSet<QString>& retained = {});
+    void recordError(const QString& error);
+    bool writeSnapshot(const QString& path, const QVector<VolumeImage>& images, const QSet<QString>& retained);
+    VolumeImage buildVolume(const QString& root, const QString& identity, int limit,
+                            const QSet<QString>& exclusions);
+    SyncResult syncVolumes(bool force, bool liveOnly, int limit, const QSet<QString>& exclusions, int hours);
+    void refreshAsync(bool forceDeep, bool liveOnly);
+    void applyChanges(const QString& key, quint64 next, const QHash<quint64, FileEntry>& changes);
+    bool baseContains(const MappedVol& volume, quint64 frn) const;
+
+    void startWatchers(const QVector<QuickRoot>& roots, const QSet<QString>& exclusions);
+    void stopWatchers();
+    void watcherLoop(void* ctx);
+    void rebuildQuickSync(const QVector<QuickRoot>& roots, const QSet<QString>& exclusions);
+    void watcherApplyAdd(const QString& path, const QuickRoot& root, const QSet<QString>& exclusions);
     void watcherApplyRemove(const QString& path);
 
     mutable QReadWriteLock m_lock;
     QVector<FileEntry> m_entries;
+    QStringList m_directoryStatus;
 
     QVector<MappedVol> m_base;
-    QVector<VolRuntime> m_vols;
-    QVector<FileDeepEntry> m_add;
-    QByteArray m_addArena;
-    QSet<quint64> m_removed;
+    QDateTime m_lastPublished;
+    QString m_indexError;
+    QString m_liveError;
+    bool m_deepEnabled = true;
+    bool m_snapshotNeedsRewrite = false;
+    QHash<QString, VolRuntime> m_vols;
 
     // mmap 三件套按 void* 存，头文件不引 windows.h
     void* m_mapFile = nullptr;
     void* m_mapObj = nullptr;
     void* m_mapView = nullptr;
-    qint64 m_mapSize = 0;
 
     void* m_watchCtx = nullptr;
+    QTimer* m_refreshTimer = nullptr;
+    QTimer* m_liveTimer = nullptr;
+    bool m_pendingForce = false;
     QAtomicInt m_running {0};
 };

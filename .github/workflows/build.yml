@@ -271,7 +271,7 @@ jobs:
           # 之后谁改了那张页都没人数 —— #94 那次（--storenet 四条红没人看见）是同一个形状。
           # 三条都离线、都不 show 窗口，加起来约 1.2 秒；linuxdo 与 random 走沙箱数据目录，
           # grid 那条自己算临时路径自己删（`src/main.cpp` 里 `--gridtest` 那一段写明了这一点）。
-          tests=(--smoke --about --cfgcheck --appdirs --pinyin --seamtest --diskbranch --mfttest --storetest --pathcfg --hotarusearchtest)
+          tests=(--smoke --about --cfgcheck --appdirs --pinyin --seamtest --diskbranch --mfttest --storetest --pathcfg --hotarustarttest --hotarusearchtest)
           if [ "$HOTARU_PACKAGE_PLUGINS" = "ON" ]; then
             tests+=(--plugintest --rowmenu --username --gridtest --linuxdotest --randtest --startuptest --storeexit)
           fi
@@ -374,6 +374,11 @@ jobs:
           tail -n 30 iscc.log
           ls -l installer
           exit $status
+
+      - name: 安装器首次安装和覆盖升级
+        shell: pwsh
+        timeout-minutes: 8
+        run: ./tools/test-installer.ps1
 
       # 插件 SDK：插件仓库（mateo-ki/ltool_plugin）独立编 dll 要的那一份 —— core 公开的头 +
       # ltoolcore.lib（导入库）+ cmake/ltool-plugin.cmake。头清单不是手抄的：

@@ -2,6 +2,7 @@
 
 #include <QWidget>
 #include <QVariantMap>
+#include <QStringList>
 
 class QListWidget;
 class QCheckBox;
@@ -30,6 +31,7 @@ signals:
     // 保存后通知：快捷键变更 / 索引设置变化需要重扫
     void hotkeyChanged(const QString& sequence);
     void rescanRequested();
+    void searchPreferencesChanged();
     void hotkeyCaptureActive(bool active);
 
 private slots:
@@ -64,6 +66,10 @@ private:
     QVariantMap indexValues() const;
     void applyGrid();
     void applyIndex();
+    void showSearchHelp();
+    void showIndexDetails();
+    void editIndexRules(bool paths);
+    void refreshIndexStatus();
     void applyPaths();
     void saveText(QLineEdit* field, const char* key);
     bool saveIni(const QVariantMap& values, bool notify = true);
@@ -87,7 +93,16 @@ private:
     SettingsControlStyle* m_controlStyle = nullptr;
     QLineEdit* m_storeMirrors = nullptr;   // 拉插件时先试的这些前缀，留空=内置那两条   // 插件商店那份 index.json 的地址，留空=内置那条
     QComboBox* m_engine = nullptr;
+    QComboBox* m_filePreview = nullptr;
+    QComboBox* m_webFallback = nullptr;
+    QComboBox* m_defaultFileType = nullptr;
+    QCheckBox* m_enableFileFilters = nullptr;
     QCheckBox* m_deep = nullptr;
+    QLabel* m_indexStatus = nullptr;
+    QLabel* m_fileRootsCount = nullptr;
+    QLabel* m_fileExclusionsCount = nullptr;
+    QStringList m_fileRoots;
+    QStringList m_fileExclusions;
     QSpinBox* m_maxEntries = nullptr;
     QSpinBox* m_refreshHours = nullptr;
     // 应用搜索的额外目录（config.ini 的 apps/roots）+ 往里找几层（apps/depth）

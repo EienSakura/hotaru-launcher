@@ -526,6 +526,7 @@ void SettingsDialog::ensurePage(int index)
     case 2: {
         auto* configPage = new ConfigPage(this);
         connect(configPage, &ConfigPage::rescanRequested, this, &SettingsDialog::rescanRequested);
+        connect(configPage, &ConfigPage::searchPreferencesChanged, this, &SettingsDialog::searchPreferencesChanged);
         connect(configPage, &ConfigPage::hotkeyChanged, this, &SettingsDialog::hotkeyChanged);
         connect(configPage, &ConfigPage::hotkeyCaptureActive, this, &SettingsDialog::hotkeyCaptureActive);
         page = configPage;

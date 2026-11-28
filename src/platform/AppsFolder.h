@@ -25,6 +25,6 @@ struct PackagedApp {
 };
 
 // 同步枚举（在扫描线程上调用；那个线程已经 CoInitializeEx 过）
-QVector<PackagedApp> packagedApps();
+QVector<PackagedApp> packagedApps(bool includeIcons = true);
 
 } // namespace Platform

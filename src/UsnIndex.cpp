@@ -408,11 +408,15 @@ JournalInfo queryJournal(HANDLE vol)
     JournalInfo info;
     USN_JOURNAL_DATA_V0 j{};
     DWORD ret = 0;
-    if (DeviceIoControl(vol, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &j, sizeof(j), &ret, nullptr)
-        && ret >= sizeof(j)) {
+    if (!DeviceIoControl(vol, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &j, sizeof(j), &ret, nullptr)) {
+        info.error = GetLastError();
+    } else if (ret >= sizeof(j) && j.FirstUsn >= 0 && j.NextUsn >= j.FirstUsn && j.LowestValidUsn >= 0) {
         info.ok = true;
         info.journalId = j.UsnJournalID;
         info.nextUsn = j.NextUsn;
+        info.firstUsn = qMax(j.FirstUsn, j.LowestValidUsn);
+    } else {
+        info.error = ERROR_INVALID_DATA;
     }
     return info;
 }
@@ -424,10 +428,28 @@ QString recordName(const BYTE* rec, const USN_RECORD_V2& r)
                               int(r.FileNameLength / 2));
 }
 
-bool enumVolumeMft(HANDLE vol, EnumResult& out)
+static const USN_RECORD_V2* checkedRecord(const BYTE* bytes, qsizetype available)
+{
+    constexpr auto header = offsetof(USN_RECORD_V2, FileName);
+    if (available < header)
+        return nullptr;
+    const auto* rec = reinterpret_cast<const USN_RECORD_V2*>(bytes);
+    if (rec->MajorVersion != 2 || rec->RecordLength < header || rec->RecordLength > available
+        || rec->FileNameOffset < header || rec->FileNameOffset > rec->RecordLength
+        || rec->FileNameLength > rec->RecordLength - rec->FileNameOffset
+        || rec->FileNameLength % sizeof(WCHAR) || rec->FileNameOffset % sizeof(WCHAR))
+        return nullptr;
+    return rec;
+}
+
+bool enumVolumeMft(HANDLE vol, EnumResult& out, bool fullReferences)
 {
     const JournalInfo ji = queryJournal(vol);
     out.journal = ji;
+    if (!ji.ok) {
+        SetLastError(ji.error);
+        return false;
+    }
 
     MFT_ENUM_DATA_V0 mft{};
     mft.StartFileReferenceNumber = 0;
@@ -437,34 +459,52 @@ bool enumVolumeMft(HANDLE vol, EnumResult& out)
 
     QByteArray buf;
     buf.resize(kBufBytes);   // 先声明再 resize：`QByteArray buf(int(n))` 会被读成函数声明
+    constexpr quint64 recordNumberMask = 0x0000FFFFFFFFFFFFull;
+    const quint64 idMask = fullReferences ? ~quint64(0) : recordNumberMask;
+    quint64 lastSlot = 0;
     for (;;) {
         DWORD ret = 0;
         if (!DeviceIoControl(vol, FSCTL_ENUM_USN_DATA, &mft, sizeof(mft),
                              buf.data(), DWORD(buf.size()), &ret, nullptr))
-            return !out.frn.isEmpty();        // 已经跑完时最后是 ERROR_HANDLE_EOF
-        if (ret < sizeof(quint64) + sizeof(USN_RECORD_V2))
+            return GetLastError() == ERROR_HANDLE_EOF && !out.frn.isEmpty();
+        if (ret == sizeof(quint64))
             break;
+        if (ret < sizeof(quint64)) {
+            SetLastError(ERROR_INVALID_DATA);
+            return false;
+        }
 
-        // 返回值开头是下一次枚举的起点
-        memcpy(&mft.StartFileReferenceNumber, buf.constData(), sizeof(quint64));
-        const BYTE* p = reinterpret_cast<const BYTE*>(buf.constData()) + sizeof(quint64);
+        quint64 next = 0;
+        memcpy(&next, buf.constData(), sizeof(next));
+        if (next <= mft.StartFileReferenceNumber) {
+            SetLastError(ERROR_INVALID_DATA);
+            return false;
+        }
+        mft.StartFileReferenceNumber = next;
+        const BYTE* cursor = reinterpret_cast<const BYTE*>(buf.constData()) + sizeof(next);
         const BYTE* end = reinterpret_cast<const BYTE*>(buf.constData()) + ret;
-        while (p + sizeof(USN_RECORD_V2) <= end) {
-            // SDK 的 USN_RECORD_V2 里"版本"就是 MajorVersion，长度字段叫 RecordLength
-            const USN_RECORD_V2& r = *reinterpret_cast<const USN_RECORD_V2*>(p);
-            if (r.MajorVersion != 2 || r.RecordLength < sizeof(USN_RECORD_V2))
-                break;
-            out.frn.append(r.FileReferenceNumber & 0x0000FFFFFFFFFFFFull);
-            out.parent.append(r.ParentFileReferenceNumber & 0x0000FFFFFFFFFFFFull);
-            out.attrs.append(r.FileAttributes);
+        while (cursor < end) {
+            const auto* r = checkedRecord(cursor, end - cursor);
+            if (!r || out.names.size() > INT32_MAX - r->FileNameLength) {
+                SetLastError(ERROR_INVALID_DATA);
+                return false;
+            }
+            const quint64 slot = r->FileReferenceNumber & recordNumberMask;
+            if (fullReferences && !out.frn.isEmpty() && slot <= lastSlot) {
+                SetLastError(ERROR_INVALID_DATA);
+                return false;
+            }
+            lastSlot = slot;
+            out.frn.append(r->FileReferenceNumber & idMask);
+            out.parent.append(r->ParentFileReferenceNumber & idMask);
+            out.attrs.append(r->FileAttributes);
             out.nameOff.append(qint32(out.names.size()));
-            out.nameLen.append(qint32(r.FileNameLength));
-            out.names.append(reinterpret_cast<const char*>(p + r.FileNameOffset), int(r.FileNameLength));
-            // 顺手记下 $MFT 自己的完整记录号（含序列号）：后面按记录号开它要用
-            if (!out.mftFrn && r.FileNameLength == 8
-                && memcmp(p + r.FileNameOffset, u"$MFT", 8) == 0)
-                out.mftFrn = r.FileReferenceNumber;
-            p += r.RecordLength;
+            out.nameLen.append(qint32(r->FileNameLength));
+            out.names.append(reinterpret_cast<const char*>(cursor + r->FileNameOffset), int(r->FileNameLength));
+            if (!out.mftFrn && r->FileNameLength == 8
+                && memcmp(cursor + r->FileNameOffset, u"$MFT", 8) == 0)
+                out.mftFrn = r->FileReferenceNumber;
+            cursor += r->RecordLength;
         }
     }
     return !out.frn.isEmpty();
@@ -681,54 +721,94 @@ bool mftSizes(const QString& root, const QVector<quint64>& want, QVector<qint64>
     return true;
 }
 
-bool readChanges(HANDLE vol, quint64 journalId, quint64 startUsn, quint64 endUsn,
-                 QVector<RawChange>& out)
+static ChangeState readError(DWORD error)
 {
-    READ_USN_JOURNAL_DATA_V0 rd{};
-    rd.StartUsn = startUsn;
-    rd.ReasonMask = 0xFFFFFFFF;
-    rd.ReturnOnlyOnClose = 0;
-    rd.Timeout = 0;
-    rd.BytesToWaitFor = 0;          // 0 = 读到这里已有的，不等新记录
-    rd.UsnJournalID = journalId;    // 对不上（日志被重建过）ioctl 直接失败
+    if (error == ERROR_JOURNAL_ENTRY_DELETED || error == ERROR_JOURNAL_NOT_ACTIVE
+        || error == ERROR_INVALID_PARAMETER || error == ERROR_INVALID_DATA
+        || error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED)
+        return ChangeState::Rebuild;
+    return ChangeState::Retry;
+}
 
-    QByteArray buf;
-    buf.resize(kBufBytes);   // 先声明再 resize：`QByteArray buf(int(n))` 会被读成函数声明
-    while (rd.StartUsn < endUsn) {
-        DWORD ret = 0;
-        if (!DeviceIoControl(vol, FSCTL_READ_USN_JOURNAL, &rd, sizeof(rd),
-                             buf.data(), DWORD(buf.size()), &ret, nullptr))
+ChangeState checkCursor(const JournalInfo& journal, quint64 savedId, quint64 startUsn)
+{
+    if (!journal.ok)
+        return readError(journal.error);
+    if (!savedId || savedId != journal.journalId
+        || startUsn < journal.firstUsn || startUsn > journal.nextUsn)
+        return ChangeState::Rebuild;
+    return ChangeState::Ready;
+}
+
+static ChangeBatch decodeChanges(const BYTE* data, DWORD bytes, quint64 start, quint64 endUsn)
+{
+    if (bytes < sizeof(quint64))
+        return {ChangeState::Rebuild, start, {}};
+    quint64 next = 0;
+    memcpy(&next, data, sizeof(next));
+    if (next <= start)
+        return {ChangeState::Retry, start, {}};
+    ChangeBatch batch{ChangeState::Ready, qMin(next, endUsn), {}};
+    const BYTE* const end = data + bytes;
+    for (const BYTE* at = data + sizeof(next); at < end;) {
+        const auto* r = checkedRecord(at, end - at);
+        if (!r || r->Usn < 0 || quint64(r->Usn) < start || quint64(r->Usn) >= next)
+            return {ChangeState::Rebuild, start, {}};
+        if (quint64(r->Usn) >= endUsn)
             break;
-        if (ret < sizeof(quint64))
-            break;
-        quint64 next = 0;
-        memcpy(&next, buf.constData(), sizeof(quint64));
-        const BYTE* p = reinterpret_cast<const BYTE*>(buf.constData()) + sizeof(quint64);
-        const BYTE* end = reinterpret_cast<const BYTE*>(buf.constData()) + ret;
-        int records = 0;
-        while (p + sizeof(USN_RECORD_V2) <= end) {
-            const USN_RECORD_V2& r = *reinterpret_cast<const USN_RECORD_V2*>(p);
-            if (r.MajorVersion != 2 || r.RecordLength < sizeof(USN_RECORD_V2))
-                break;
-            ++records;
-            if (r.Usn >= endUsn)
-                return true;                  // 越过我们要的那段了，下一轮再续
-            RawChange c;
-            c.frn = r.FileReferenceNumber & 0x0000FFFFFFFFFFFFull;
-            c.parentFrn = r.ParentFileReferenceNumber & 0x0000FFFFFFFFFFFFull;
-            c.reason = r.Reason;
-            c.attrs = r.FileAttributes;
-            c.name = recordName(p, r);
-            // $ 开头的流名/根目录自己不进变更表
-            if (!c.name.startsWith(QLatin1Char('$')))
-                out.append(c);
-            p += r.RecordLength;
-        }
-        if (records == 0 || next <= rd.StartUsn)
-            break;                            // 没前进就收工，别在这打转
-        rd.StartUsn = next;
+        batch.records.append({r->FileReferenceNumber, r->ParentFileReferenceNumber,
+                              recordName(at, *r), r->Reason, r->FileAttributes});
+        at += r->RecordLength;
     }
-    return true;
+    return batch;
+}
+
+ChangeBatch readChanges(HANDLE vol, const JournalInfo& journal, quint64 savedId, quint64 startUsn)
+{
+    const auto state = checkCursor(journal, savedId, startUsn);
+    if (state != ChangeState::Ready || startUsn == journal.nextUsn)
+        return {state, startUsn, {}};
+
+    READ_USN_JOURNAL_DATA_V0 request{};
+    request.StartUsn = startUsn;
+    request.ReasonMask = USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_NEW_NAME
+        | USN_REASON_RENAME_OLD_NAME | USN_REASON_BASIC_INFO_CHANGE;
+    request.UsnJournalID = journal.journalId;
+    QByteArray data(256 * 1024, Qt::Uninitialized);
+    DWORD bytes = 0;
+    if (!DeviceIoControl(vol, FSCTL_READ_USN_JOURNAL, &request, sizeof(request),
+                         data.data(), DWORD(data.size()), &bytes, nullptr))
+        return {readError(GetLastError()), startUsn, {}};
+    return decodeChanges(reinterpret_cast<const BYTE*>(data.constData()), bytes, startUsn, journal.nextUsn);
+}
+
+bool journalSelftest()
+{
+    const JournalInfo journal{true, 24, 300, 100, ERROR_SUCCESS};
+    if (checkCursor(journal, 24, 101) != ChangeState::Ready
+        || checkCursor(journal, 24, 99) != ChangeState::Rebuild
+        || checkCursor(journal, 25, 101) != ChangeState::Rebuild
+        || checkCursor(journal, 24, 301) != ChangeState::Rebuild
+        || checkCursor({false, 0, 0, 0, ERROR_ACCESS_DENIED}, 24, 101) != ChangeState::Retry)
+        return false;
+    constexpr DWORD size = 8 + sizeof(USN_RECORD_V2);
+    alignas(USN_RECORD_V2) BYTE buffer[size]{};
+    const quint64 next = 201;
+    memcpy(buffer, &next, 8);
+    auto* record = reinterpret_cast<USN_RECORD_V2*>(buffer + 8);
+    record->MajorVersion = 2;
+    record->RecordLength = sizeof(*record);
+    record->FileNameOffset = offsetof(USN_RECORD_V2, FileName);
+    record->FileNameLength = sizeof(WCHAR);
+    record->FileName[0] = L'x';
+    record->FileReferenceNumber = 0x0003000000000009ull;
+    record->Usn = 120;
+    const auto clean = decodeChanges(buffer, size, 100, 300);
+    record->RecordLength = size * 2;
+    const auto corrupt = decodeChanges(buffer, size, 100, 300);
+    return clean.state == ChangeState::Ready && clean.nextUsn == next && clean.records.size() == 1
+        && clean.records.first().frn == 0x0003000000000009ull
+        && corrupt.state == ChangeState::Rebuild && corrupt.nextUsn == 100 && corrupt.records.isEmpty();
 }
 
 } // namespace UsnIndex
