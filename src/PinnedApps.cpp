@@ -59,11 +59,23 @@ QString str(const QJsonObject& o, const char* key)
     return o.value(QLatin1String(key)).toString();
 }
 
+bool isSystemTargetType(const QString& type)
+{
+    return type == QLatin1String("appsfolder") || type == QLatin1String("settings") || type == QLatin1String("system");
+}
+
+QString systemTargetType(const QString& path)
+{
+    if (PinnedApps::isAppsFolderTarget(path)) return QStringLiteral("appsfolder");
+    if (SysTools::isSettingsTarget(path)) return QStringLiteral("settings");
+    if (!systemEntry(path).systemId.isEmpty()) return QStringLiteral("system");
+    return {};
+}
+
 QString deriveTargetType(const PinnedApp& app)
 {
-    if (PinnedApps::isAppsFolderTarget(app.targetPath)) return QStringLiteral("appsfolder");
-    if (SysTools::isSettingsTarget(app.targetPath)) return QStringLiteral("settings");
-    if (!systemEntry(app.targetPath).systemId.isEmpty()) return QStringLiteral("system");
+    if (const auto systemType = systemTargetType(app.targetPath); !systemType.isEmpty())
+        return systemType;
     if (QFileInfo(app.targetPath).isDir()) return QStringLiteral("folder");
     const QString ext = QFileInfo(app.targetPath).suffix().toLower();
     if (ext == QLatin1String("lnk"))
@@ -80,8 +92,8 @@ QString deriveTargetType(const PinnedApp& app)
 bool knownTargetType(const PinnedApp& app)
 {
     const auto type = PinnedApps::targetType(app);
-    if (type == QLatin1String("appsfolder") || type == QLatin1String("settings") || type == QLatin1String("system"))
-        return type == deriveTargetType(app) && app.arguments.isEmpty() && app.workingDirectory.isEmpty();
+    if (isSystemTargetType(type))
+        return type == systemTargetType(app.targetPath) && app.arguments.isEmpty() && app.workingDirectory.isEmpty();
     return QStringList{"exe","lnk","bat","cmd","folder"}.contains(type);
 }
 
@@ -90,7 +102,8 @@ QJsonObject toJson(const PinnedApp& app)
     QJsonObject o;
     o.insert(QStringLiteral("id"), app.id);
     o.insert(QStringLiteral("title"), app.title);
-    o.insert(QStringLiteral("targetType"), app.targetType);
+    // 旧版只接受既有类型。用快捷方式类型保住格位，新版按系统路径恢复具体类型。
+    o.insert(QStringLiteral("targetType"), PinnedApps::isSystemTarget(app) ? QStringLiteral("lnk") : app.targetType);
     o.insert(QStringLiteral("targetPath"), app.targetPath);
     o.insert(QStringLiteral("arguments"), app.arguments);
     o.insert(QStringLiteral("workingDirectory"), app.workingDirectory);
@@ -126,6 +139,10 @@ PinnedApp fromJson(const QJsonObject& o, int fallbackOrder)
         app.title = QFileInfo(app.targetPath).completeBaseName();
     if (app.targetType.isEmpty())
         app.targetType = deriveTargetType(app);
+    else if (app.targetType == QLatin1String("lnk")) {
+        if (const auto systemType = systemTargetType(app.targetPath); !systemType.isEmpty())
+            app.targetType = systemType;
+    }
     return app;
 }
 
@@ -466,8 +483,7 @@ bool isAppsFolderTarget(const QString& path)
 
 bool isSystemTarget(const PinnedApp& app)
 {
-    const QString type = targetType(app);
-    return type == QLatin1String("appsfolder") || type == QLatin1String("settings") || type == QLatin1String("system");
+    return isSystemTargetType(targetType(app));
 }
 
 bool add(PinnedApp app, int row, int column, QString* error)
@@ -681,6 +697,11 @@ LauncherConfig config()
             const auto backup=path+QStringLiteral(".layout-v1-")+QDateTime::currentDateTimeUtc().toString("yyyyMMdd-hhmmsszzz")+QStringLiteral(".json");
             if (QFile::copy(path,backup)) saveConfig(cfg,nullptr);
             else Utils::log(QStringLiteral("hotaru: 布局迁移备份失败，保留原文件"));
+    } else if (std::any_of(array.cbegin(), array.cend(), [](const QJsonValue& item) {
+        return isSystemTargetType(str(item.toObject(), "targetType"));
+    })) {
+        // 将早期开发版保存的具体类型转换成旧版可读的形式。
+        saveConfig(cfg, nullptr);
         }
     }
     return cfg;

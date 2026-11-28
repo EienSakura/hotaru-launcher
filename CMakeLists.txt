@@ -484,6 +484,14 @@ endif() # HOTARU_BUNDLE_PLUGINS
 
 # ---- Qt 运行库部署：把 exe 所需的 Qt DLL / platform 插件复制到输出目录，
 #      避免 "no Qt platform plugin could be initialized" ----
+if(MSVC)
+    set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+    include(InstallRequiredSystemLibraries)
+    if(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
+        set(hotaru_qt_skip_crt "$<$<NOT:$<CONFIG:Debug>>:--no-compiler-runtime>")
+    endif()
+endif()
+
 find_program(QT_WINDEPLOYQT_EXE windeployqt
     HINTS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/tools/Qt6/bin"
 )
@@ -498,16 +506,30 @@ if(QT_WINDEPLOYQT_EXE)
                 --no-system-d3d-compiler
                 --no-system-dxc-compiler
                 --no-opengl-sw
+                ${hotaru_qt_skip_crt}
                 --exclude-plugins qtuiotouchplugin
                 --include-plugins qsvg,qsvgicon
                 "$<TARGET_FILE:ltool>"
         # Qt 的 winsdkicu 使用 Windows 自带的库。旧版部署工具可能复制构建机上的系统副本。
         COMMAND "${CMAKE_COMMAND}" -E rm -f "$<TARGET_FILE_DIR:ltool>/icuuc.dll"
         COMMENT "windeployqt: 部署 Qt 运行库到输出目录"
+        COMMAND_EXPAND_LISTS
         VERBATIM
     )
 else()
     message(WARNING "windeployqt 未找到，exe 目录不会自动部署 Qt 运行库")
+endif()
+
+if(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
+    # 随程序部署编译器的可再分发 DLL，安装时无需写入系统目录。
+    add_custom_target(hotaru-runtime
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:ltool>"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS} "$<TARGET_FILE_DIR:ltool>"
+        COMMENT "复制 Visual C++ 可再分发运行库"
+        VERBATIM
+    )
+    add_dependencies(ltool hotaru-runtime)
 endif()
 
 # imageformats/qjpeg.dll 硬导入 jpeg62.dll，但 windeployqt 只管 Qt 自己的产物、

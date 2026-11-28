@@ -30,6 +30,9 @@
 #include <QPointer>
 #include <QFileInfo>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QTemporaryFile>
 #include <QLineEdit>
 #include <QListWidget>
@@ -247,6 +250,42 @@ int runHotaruSearchSelftest()
     check("缺失 AppsFolder 应用保留格位并拒绝启动",
           !PinnedApps::supportsTarget(missing.targetPath) && PinnedApps::saveConfig(unavailable)
           && PinnedApps::isPinned(missing) && !PinnedApps::targetExists(missing) && !PinnedApps::launch(missing));
+    QFile savedPins(PinnedApps::configPath());
+    auto storedPins = savedPins.open(QIODevice::ReadOnly)
+        ? QJsonDocument::fromJson(savedPins.readAll()).object() : QJsonObject{};
+    savedPins.close();
+    auto storedItems = storedPins.value(QStringLiteral("pinnedApps")).toArray();
+    const auto reloadedPins = PinnedApps::config().pinnedApps;
+    check("系统固定项使用旧版可读类型并能恢复原有动作与格位",
+          storedItems.size() >= 3 && storedItems.size() == reloadedPins.size()
+          && std::all_of(storedItems.begin(), storedItems.end(), [](const auto& value) {
+              return value.toObject().value(QStringLiteral("targetType")).toString() == QLatin1String("lnk");
+          }) && std::all_of(reloadedPins.begin(), reloadedPins.end(), [](const auto& app) {
+              return PinnedApps::isSystemTarget(app);
+          }) && std::any_of(reloadedPins.begin(), reloadedPins.end(), [&](const auto& app) {
+              return app.id == retained.id && app.gridRow == cell.y() && app.gridColumn == cell.x();
+          }));
+    if (!storedItems.isEmpty()) {
+        for (int i = 0; i < storedItems.size(); ++i) {
+            auto item = storedItems.at(i).toObject();
+            item.insert(QStringLiteral("targetType"), PinnedApps::fromTarget(item.value(QStringLiteral("targetPath")).toString()).targetType);
+            storedItems.replace(i, item);
+        }
+        storedPins.insert(QStringLiteral("pinnedApps"), storedItems);
+    }
+    const auto earlyConfig = QJsonDocument(storedPins).toJson();
+    const bool seededOldTypes = !storedItems.isEmpty() && savedPins.open(QIODevice::WriteOnly)
+        && savedPins.write(earlyConfig) == earlyConfig.size();
+    savedPins.close();
+    const auto migratedPins = PinnedApps::config().pinnedApps;
+    const auto migratedBytes = savedPins.open(QIODevice::ReadOnly) ? savedPins.readAll() : QByteArray{};
+    savedPins.close();
+    const auto migratedItems = QJsonDocument::fromJson(migratedBytes).object().value(QStringLiteral("pinnedApps")).toArray();
+    check("早期开发版的系统类型自动迁移为可回退配置",
+          seededOldTypes && migratedPins.size() == reloadedPins.size() && migratedItems.size() == storedItems.size()
+          && std::all_of(migratedItems.begin(), migratedItems.end(), [](const auto& value) {
+              return value.toObject().value(QStringLiteral("targetType")).toString() == QLatin1String("lnk");
+          }));
     check("恢复隔离固定项", PinnedApps::save({}));
     query(QStringLiteral("calc"));
     int calcRows = 0;

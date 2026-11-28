@@ -308,8 +308,8 @@ def main():
     L.append('')
     L.append('## 📦 下载与安装')
     L.append('')
-    L.append('Windows 10 及以上（安装包已声明 `MinVersion=10.0`）。按用户安装，**不需要管理员**，'
-             '默认装到 `%LOCALAPPDATA%\\Programs\\Hotaru`（可在向导中更改）；双击安装向导走完即可，托盘常驻，`Alt+Space` 呼出。')
+    L.append('适用于 Windows 10 1809（17763）及以上版本的 x64 系统。按用户安装，**不需要管理员**，'
+             '默认装到 `%LOCALAPPDATA%\\Programs\\Hotaru`（可在向导中更改）。安装完成时可选择启动 Hotaru，启动后按 `Alt+Space` 呼出。')
     L.append('')
     L.append('| 文件 | 大小 | sha256 前 8 位 | 说明 |')
     L.append('| :--- | :--- | :--- | :--- |')
