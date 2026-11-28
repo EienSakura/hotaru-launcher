@@ -32,9 +32,18 @@ function Invoke-Setup([string]$File, [string]$Log, [switch]$Uninstall) {
 
 function Test-InstalledVersion([string]$Expected) {
     $app = Join-Path $target 'Hotaru.exe'
-    $output = & $app --hotaru-channel-info
-    if ($LASTEXITCODE -ne 0 -or $output -ne "Hotaru $Expected") {
-        throw "安装后程序版本不符或无法启动：$output"
+    $stdout = Join-Path $fixture 'channel.stdout'
+    $stderr = Join-Path $fixture 'channel.stderr'
+    $process = Start-Process -FilePath $app -ArgumentList '--hotaru-channel-info' -WorkingDirectory $target `
+        -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    if (!$process.WaitForExit(15000)) {
+        $process.Kill()
+        throw '安装后的程序启动超时。'
+    }
+    $output = ([string](Get-Content -LiteralPath $stdout -Raw)).Trim()
+    if ($process.ExitCode -ne 0 -or $output -ne "Hotaru $Expected") {
+        $errorOutput = ([string](Get-Content -LiteralPath $stderr -Raw)).Trim()
+        throw "安装后程序版本不符或无法启动。退出码 $($process.ExitCode)，输出 $output，错误 $errorOutput"
     }
 }
 
