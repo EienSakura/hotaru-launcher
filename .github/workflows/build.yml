@@ -375,6 +375,11 @@ jobs:
           ls -l installer
           exit $status
 
+      - name: 安装器首次安装和覆盖升级
+        shell: pwsh
+        timeout-minutes: 8
+        run: ./tools/test-installer.ps1
+
       # 插件 SDK：插件仓库（mateo-ki/ltool_plugin）独立编 dll 要的那一份 —— core 公开的头 +
       # ltoolcore.lib（导入库）+ cmake/ltool-plugin.cmake。头清单不是手抄的：
       # tools/make_sdk.py 从 plugins/ 里真实 include 的那些求**传递闭包**，多一个少一个跟着源码走。
