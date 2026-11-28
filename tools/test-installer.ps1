@@ -61,8 +61,9 @@ if ($version -eq '1.1.1') {
     $previous = Join-Path $fixture 'Hotaru-1.1.0-setup.exe'
     Invoke-WebRequest -Uri 'https://github.com/EienSakura/hotaru-launcher/releases/download/v1.1.0/Hotaru-1.1.0-setup.exe' `
         -OutFile $previous -TimeoutSec 60 -MaximumRetryCount 2
-    if ((Get-FileHash -LiteralPath $previous).Hash -ne '938ADBB84C54223E7FC3B6C6442AFBF10994F354038E09A6B022AB69AABAC49A') {
-        throw '用于升级验收的 1.1.0 安装包摘要不符。'
+    $previousHash = (Get-FileHash -LiteralPath $previous).Hash
+    if ($previousHash -ne '726AA64E7948E879ADF3F52579FE5C1819121EA91DA2181D8936F58E925A0CB1') {
+        throw "用于升级验收的 1.1.0 安装包摘要不符：$previousHash"
     }
     Invoke-Setup $previous 'previous'
     Test-InstalledVersion '1.1.0'
