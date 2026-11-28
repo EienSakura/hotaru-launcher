@@ -443,8 +443,11 @@ bool FileIndexer::restoreCachedSnapshot()
 QString FileIndexer::indexStatus(bool includeVolumes) const
 {
     QReadLocker lock(&m_lock);
+    const bool updating = m_running.loadRelaxed() != 0;
+    if (updating && !includeVolumes)
+        return QStringLiteral("正在更新文件索引");
     QStringList lines;
-    if (m_running.loadRelaxed())
+    if (updating)
         lines << QStringLiteral("正在更新文件索引");
     if (!m_deepEnabled)
         lines << QStringLiteral("深索引已关闭，使用快索引");

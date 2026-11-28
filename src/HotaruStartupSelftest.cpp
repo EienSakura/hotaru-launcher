@@ -151,6 +151,12 @@ int runHotaruSearchSelftest()
     auto* input = window.findChild<QLineEdit*>(QStringLiteral("input"));
     if (!input)
         return 1;
+    const auto* status = window.findChild<QLabel*>(QStringLiteral("launcherStatus"));
+    const auto detail = QStringLiteral("索引待更新\r\n保留快照");
+    window.resize(900, 450);
+    window.setStatus(detail);
+    check("底栏状态单行显示，悬停保留明细",
+          status && status->text() == QStringLiteral("索引待更新 · 保留快照") && status->toolTip() == detail);
     const auto query = [&](const QString& text) {
         input->setText(text);
         window.flushSearch();
@@ -268,6 +274,8 @@ int runHotaruSearchSelftest()
         }
         auto& index = FileIndexer::instance();
         index.reindexAsync(true);
+        check("正在刷新时底栏只显示当前操作",
+              status && status->text() == QStringLiteral("正在更新文件索引"));
         for (int i = 0; i < 3; ++i) {
             QThreadPool::globalInstance()->waitForDone();
             QCoreApplication::processEvents();

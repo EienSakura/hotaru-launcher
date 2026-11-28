@@ -541,6 +541,8 @@ void SearchWindow::buildUi()
 
     m_hint = new QLabel(
         "右键管理 · 搜索启动", this);
+    m_hint->setObjectName(QStringLiteral("launcherStatus"));
+    m_hint->setTextFormat(Qt::PlainText);
     m_hint->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     m_hint->setFixedHeight(28);
     Theme::bindLauncher(m_hint, "color:@sectionText;background:transparent;font-size:7.5pt;");
@@ -1378,6 +1380,8 @@ void SearchWindow::setStatus(const QString& detail)
     const auto match=counts.match(detail);
     if (match.hasMatch()) text=QStringLiteral("索引 · %1 应用 · %2 文件").arg(match.captured(1),match.captured(2));
     else if (detail.contains("Enter") || detail.contains(QStringLiteral("呼出/隐藏"))) text=QStringLiteral("右键管理 · 搜索启动");
+    static const QRegularExpression lineBreaks(QStringLiteral("[\\r\\n\\x{2028}\\x{2029}]+"));
+    text.replace(lineBreaks, QStringLiteral(" · "));
     m_hint->setText(m_hint->fontMetrics().elidedText(text,Qt::ElideRight,m_hint->width()));
 }
 
