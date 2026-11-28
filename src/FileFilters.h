@@ -6,6 +6,8 @@
 
 namespace FileFilters {
 
+inline constexpr char enabledKey[] = "search/enableFileFilters";
+
 struct Option {
     QString id;
     QString label;

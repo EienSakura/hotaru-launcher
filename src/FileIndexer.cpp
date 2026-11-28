@@ -114,7 +114,8 @@ struct FileQuery {
             if (const auto* option = FileFilters::find(defaultType))
                 types << option;
         auto tokens = queryTokens(expression.remainder);
-        if (interpretFilters && !tokens.isEmpty() && !tokens.last().quoted && tokens.last().value.contains('|')) {
+        if (interpretFilters && !WebShortcuts::looksLikeUrl(input)
+            && !tokens.isEmpty() && !tokens.last().quoted && tokens.last().value.contains('|')) {
             const auto suffixes = extensionsOf(tokens.last().value, '|');
             if (suffixes.size() > 1 && std::all_of(suffixes.cbegin(), suffixes.cend(), knownExtension)) {
                 extensions << suffixes;
@@ -122,7 +123,7 @@ struct FileQuery {
             }
         }
         for (const auto& token : tokens)
-            add(token.value);
+            add(token.value, interpretFilters);
         valid &= !words.isEmpty() || !paths.isEmpty() || !extensions.isEmpty() || !exact.isEmpty() || !types.isEmpty();
         literalName = words.join(' ');
         QString candidate = exact;
@@ -138,12 +139,12 @@ struct FileQuery {
         probe = candidate.toUtf8();
     }
 
-    void add(const QString& token)
+    void add(const QString& token, bool interpretFilters)
     {
         if (token.isEmpty())
             return;
         QString term = token.toCaseFolded();
-        if (term.startsWith("ext:")) {
+        if (interpretFilters && term.startsWith("ext:")) {
             const auto suffixes = extensionsOf(term.mid(4), ';');
             valid &= !suffixes.isEmpty();
             extensions << suffixes;
@@ -1392,7 +1393,7 @@ FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit,
                                                 const QString& defaultType, bool interpretFilters) const
 {
     QVector<FileEntry> res, dirs;
-    const FileQuery q(query.trimmed(), defaultType, interpretFilters && !WebShortcuts::looksLikeUrl(query));
+    const FileQuery q(query.trimmed(), defaultType, interpretFilters);
     if (!q.valid || limit <= 0)
         return {};
     const int cap = 2 * (limit + 1);

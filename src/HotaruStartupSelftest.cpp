@@ -3,6 +3,7 @@
 #include "platform/CtrlTap.h"
 #include "platform/ResidentLock.h"
 #include "FileIndexer.h"
+#include "FileFilters.h"
 #include "SearchWindow.h"
 #include "LauncherTheme.h"
 #include "Theme.h"
@@ -24,7 +25,7 @@
 #include <QTabBar>
 #include <QToolButton>
 #include <QMessageBox>
-#include <QMenu>
+#include <QMouseEvent>
 #include <QTimer>
 #include <QPointer>
 #include <QFileInfo>
@@ -373,9 +374,8 @@ int runHotaruSearchSelftest()
     check("关闭时无匹配也不显示网页兜底", !hasResult("search-engine"));
     searchConfig.setValue("search/showTypeFilter", false);
     query(QStringLiteral("paging | wj"));
-    auto* filterButton = window.findChild<QToolButton*>(QStringLiteral("launcherFileFilter"));
-    check("隐藏筛选按钮时仍支持明确类型语法与分页",
-          filterButton && filterButton->isHidden() && hasResult("file-results:back")
+    check("启动器仅通过指令使用筛选，旧入口配置不影响类型语法与分页",
+          !window.findChild<QToolButton*>(QStringLiteral("launcherFileFilter")) && hasResult("file-results:back")
           && countFiles() == 40 && moreRow() >= 0);
     if (list && moreRow() >= 0) {
         list->setCurrentRow(moreRow());
@@ -400,6 +400,14 @@ int runHotaruSearchSelftest()
         QCoreApplication::processEvents();
     }
     check("快速切换类型时旧分页结果不进入当前列表", countFiles() == 0 && hasResult("file-results:back"));
+    searchConfig.setValue(QLatin1String(FileFilters::enabledKey), false);
+    query(QStringLiteral("paging type:file"));
+    check("关闭文件筛选后类型指令按普通文字搜索", !hasResult("file-results:back") && countFiles() == 0);
+    query(QStringLiteral("paging ext:txt"));
+    check("关闭文件筛选后后缀指令按普通文字搜索", countFiles() == 0);
+    query(QStringLiteral("path:T:/ paging"));
+    check("关闭文件筛选后原有路径语法仍可用", countFiles() == 20);
+    searchConfig.remove(QLatin1String(FileFilters::enabledKey));
     for (const auto& key : {"search/filePreview", "search/webFallback", "search/showTypeFilter", "search/defaultFileType"})
         searchConfig.remove(key);
     query(QStringLiteral("paging "));
@@ -428,7 +436,7 @@ int runHotaruSearchSelftest()
         const auto* gear = window.findChild<QToolButton*>(QStringLiteral("hotaruSettings"));
         auto* addPage = window.findChild<QToolButton*>(QStringLiteral("launcherAddPage"));
         const auto* clipboardBack = window.findChild<QToolButton*>(QStringLiteral("clipHistoryBack"));
-        bool glyphs = gear && addPage && filterButton && clipboardBack;
+        bool glyphs = gear && addPage && clipboardBack;
         const auto originalMode = Theme::current();
         const QString shots = qEnvironmentVariable("HOTARU_SEARCH_AUDIT_DIR");
         for (const auto mode : {Theme::Mode::Light, Theme::Mode::Dark}) {
@@ -442,13 +450,27 @@ int runHotaruSearchSelftest()
                                                             : QStringLiteral("search-dark.png");
                 check("保存搜索结果图标验收截图",
                       QDir().mkpath(shots) && window.grab().save(QDir(shots).filePath(name)));
+                query(QStringLiteral("host"));
+                if (list->currentItem()) {
+                    const auto row = list->visualItemRect(list->currentItem());
+                    const QPoint pos(row.right() - 65, row.center().y());
+                    auto* viewport = list->viewport();
+                    QMouseEvent move(QEvent::MouseMove, pos, viewport->mapToGlobal(pos),
+                                     Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+                    QCoreApplication::sendEvent(viewport, &move);
+                    const auto hoverName = mode == Theme::Mode::Light ? QStringLiteral("hover-light.png")
+                                                                    : QStringLiteral("hover-dark.png");
+                    check("保存定位图标悬停验收截图", window.grab().save(QDir(shots).filePath(hoverName)));
+                    QEvent leave(QEvent::Leave);
+                    QCoreApplication::sendEvent(viewport, &leave);
+                }
             }
             query(QStringLiteral("paging type:file"));
             const auto back = iconFor("file-results:back");
             query(QStringLiteral("rescan"));
             const auto refresh = iconFor("rescan");
-            if (addPage && filterButton && clipboardBack) {
-                const QIcon icons[] = {more, web, back, refresh, addPage->icon(), filterButton->icon(), clipboardBack->icon()};
+            if (addPage && clipboardBack) {
+                const QIcon icons[] = {more, web, back, refresh, addPage->icon(), clipboardBack->icon()};
                 for (const qreal scale : {1., 1.5, 2.})
                     for (size_t i = 0; i < std::size(icons); ++i)
                         if (!visibleGlyph(icons[i], scale)) {
@@ -459,8 +481,8 @@ int runHotaruSearchSelftest()
         }
         Theme::setMode(originalMode);
         check("清晰线框适配浅深色和 100%／150%／200% 缩放", glyphs);
-        const QToolButton* controls[] = {gear, addPage, filterButton, clipboardBack};
-        check("设置、筛选、返回及新增页支持键盘焦点和辅助名称",
+        const QToolButton* controls[] = {gear, addPage, clipboardBack};
+        check("设置、返回及新增页支持键盘焦点和辅助名称",
               std::all_of(std::begin(controls), std::end(controls), [](const QToolButton* button) {
                   return button && button->focusPolicy() == Qt::StrongFocus && !button->accessibleName().isEmpty();
               }));
@@ -475,29 +497,6 @@ int runHotaruSearchSelftest()
         check("新增页面的线框按钮支持键盘激活",
               PinnedApps::pageCount(PinnedApps::config()) == PinnedApps::pageCount(beforePages) + 1);
         PinnedApps::saveConfig(beforePages);
-        query(QStringLiteral("paging"));
-        bool selectedType = false;
-        if (filterButton) {
-            QTimer::singleShot(0, &window, [&] {
-                auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
-                if (!menu) return;
-                for (auto* action : menu->actions()) {
-                    if (action->text() != QStringLiteral("文件夹")) continue;
-                    menu->setActiveAction(action);
-                    QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
-                    QCoreApplication::sendEvent(menu, &enter);
-                    selectedType = true;
-                    break;
-                }
-                menu->close();
-            });
-            filterButton->click();
-            QThreadPool::globalInstance()->waitForDone();
-            QCoreApplication::processEvents();
-        }
-        check("按键可在筛选菜单选择类型", selectedType && countFiles() == 0
-              && hasResult("file-results:back") && filterButton->text() == QStringLiteral("文件夹"));
-        press(Qt::Key_Escape);
         window.show();
         query(QStringLiteral("name:exact-eight-paging-00.txt"));
         const bool before = countFiles() == 1;

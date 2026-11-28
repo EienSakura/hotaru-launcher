@@ -2,6 +2,7 @@
 
 #include <QWidget>
 #include <QVariantMap>
+#include <QStringList>
 
 class QListWidget;
 class QCheckBox;
@@ -9,7 +10,6 @@ class QComboBox;
 class QFormLayout;
 class QGroupBox;
 class QLabel;
-class QPlainTextEdit;
 class QSpinBox;
 class QLineEdit;
 class QRadioButton;
@@ -66,6 +66,10 @@ private:
     QVariantMap indexValues() const;
     void applyGrid();
     void applyIndex();
+    void showSearchHelp();
+    void showIndexDetails();
+    void editIndexRules(bool paths);
+    void refreshIndexStatus();
     void applyPaths();
     void saveText(QLineEdit* field, const char* key);
     bool saveIni(const QVariantMap& values, bool notify = true);
@@ -92,11 +96,13 @@ private:
     QComboBox* m_filePreview = nullptr;
     QComboBox* m_webFallback = nullptr;
     QComboBox* m_defaultFileType = nullptr;
-    QCheckBox* m_showTypeFilter = nullptr;
+    QCheckBox* m_enableFileFilters = nullptr;
     QCheckBox* m_deep = nullptr;
     QLabel* m_indexStatus = nullptr;
-    QPlainTextEdit* m_fileRoots = nullptr;
-    QPlainTextEdit* m_fileExclusions = nullptr;
+    QLabel* m_fileRootsCount = nullptr;
+    QLabel* m_fileExclusionsCount = nullptr;
+    QStringList m_fileRoots;
+    QStringList m_fileExclusions;
     QSpinBox* m_maxEntries = nullptr;
     QSpinBox* m_refreshHours = nullptr;
     // 应用搜索的额外目录（config.ini 的 apps/roots）+ 往里找几层（apps/depth）

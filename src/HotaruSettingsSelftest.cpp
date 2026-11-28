@@ -1,5 +1,7 @@
 #include "BuildChannel.h"
 #include "ConfigPage.h"
+#include "FileFilters.h"
+#include "FileIndexer.h"
 #include "HotaruNativeHost.h"
 #include "HotaruPluginRepository.h"
 #include "InstallLogDialog.h"
@@ -20,6 +22,7 @@
 #include <QComboBox>
 #include <QContextMenuEvent>
 #include <QDir>
+#include <QDialogButtonBox>
 #include <QFile>
 #include <QFocusFrame>
 #include <QFrame>
@@ -481,6 +484,14 @@ int runSurfaceAudit(const QStringList& args)
         if (scroll && roots) {
             check(QStringLiteral("搜索偏好截图"), shot(&window, QStringLiteral("search")));
             captureCombo(&window, "settingsSearchEngine");
+            captureModal(QStringLiteral("fileFilterHelpDialog"), QStringLiteral("modal-search-filters"),
+                         [&] { click("settingsFileFilterHelp"); });
+            captureModal(QStringLiteral("fileIndexDetailsDialog"), QStringLiteral("modal-index-details"),
+                         [&] { click("settingsFileIndexDetails"); });
+            captureModal(QStringLiteral("fileRootsDialog"), QStringLiteral("modal-file-roots"),
+                         [&] { click("settingsManageFileRoots"); });
+            captureModal(QStringLiteral("fileExclusionsDialog"), QStringLiteral("modal-file-exclusions"),
+                         [&] { click("settingsManageFileExclusions"); });
             scroll->ensureWidgetVisible(roots, 16, 48);
             check(QStringLiteral("应用搜索额外项目截图"), shot(&window, QStringLiteral("search-app-roots")));
         }
@@ -666,18 +677,18 @@ int runChromeAudit(bool windowsBackend)
         launcher.setAttribute(Qt::WA_DontShowOnScreen);
         launcher.show();
         launcher.refreshLauncher();
-        const auto* fileFilter = launcher.findChild<QToolButton*>(QStringLiteral("launcherFileFilter"));
+        const auto* searchInput = launcher.findChild<QLineEdit*>(QStringLiteral("input"));
         const HWND launcherHwnd = reinterpret_cast<HWND>(launcher.winId());
-        bool filterHit = false;
-        if (fileFilter && fileFilter->isVisible()) {
-            const auto center = fileFilter->mapTo(&launcher, fileFilter->rect().center());
+        bool searchHit = false;
+        if (searchInput && searchInput->isVisible()) {
+            const auto center = searchInput->mapTo(&launcher, QPoint(searchInput->width() - 18, searchInput->height() / 2));
             const qreal scale = launcher.devicePixelRatioF();
             POINT screen{qRound(center.x() * scale), qRound(center.y() * scale)};
             ClientToScreen(launcherHwnd, &screen);
-            filterHit = SendMessageW(launcherHwnd, WM_NCHITTEST, 0, MAKELPARAM(screen.x, screen.y)) == HTCLIENT;
+            searchHit = SendMessageW(launcherHwnd, WM_NCHITTEST, 0, MAKELPARAM(screen.x, screen.y)) == HTCLIENT;
         }
-        check("Windows 启动器句柄保持隐藏，文件筛选属于按钮点击区域",
-              !IsWindowVisible(launcherHwnd) && filterHit);
+        check("Windows 启动器句柄保持隐藏，搜索框右侧可点击",
+              !IsWindowVisible(launcherHwnd) && searchHit);
         RECT frame{};
         POINT client{0, 0};
         check("Windows 客户区从窗口外缘开始，系统标题栏没有占据额外高度",
@@ -1340,8 +1351,11 @@ int runConfigChecks()
         auto* applyGrid = dialog.findChild<QPushButton*>("applyGrid");
         auto* depth = dialog.findChild<QSpinBox*>("settingsAppDepth");
         auto* applyIndex = dialog.findChild<QPushButton*>("applyIndex");
-        auto* fileRoots = dialog.findChild<QPlainTextEdit*>("settingsFileRoots");
-        auto* fileExclusions = dialog.findChild<QPlainTextEdit*>("settingsFileExclusions");
+        auto* fileRoots = dialog.findChild<QPushButton*>("settingsManageFileRoots");
+        auto* fileExclusions = dialog.findChild<QPushButton*>("settingsManageFileExclusions");
+        auto* filterHelp = dialog.findChild<QPushButton*>("settingsFileFilterHelp");
+        auto* indexDetails = dialog.findChild<QPushButton*>("settingsFileIndexDetails");
+        auto* indexSummary = dialog.findChild<QLabel*>("settingsFileIndexStatus");
         auto* proxyEdit = dialog.findChild<QLineEdit*>("settingsDownloadProxy");
         auto* captures = dialog.findChild<QLineEdit*>("settingsCapturePath");
         auto* recordings = dialog.findChild<QLineEdit*>("settingsRecordingPath");
@@ -1354,7 +1368,7 @@ int runConfigChecks()
         auto* filePreview = dialog.findChild<QComboBox*>("settingsFilePreview");
         auto* webFallback = dialog.findChild<QComboBox*>("settingsWebFallback");
         auto* defaultFileType = dialog.findChild<QComboBox*>("settingsDefaultFileType");
-        auto* showTypeFilter = dialog.findChild<QCheckBox*>("settingsShowTypeFilter");
+        auto* enableFileFilters = dialog.findChild<QCheckBox*>("settingsEnableFileFilters");
         const bool ready = tabs && rows && columns && applyGrid && depth && applyIndex
             && proxyEdit && captures && recordings && applyPaths && openData && clearIndex
             && favorites && discard && startPage;
@@ -1389,22 +1403,23 @@ int runConfigChecks()
                 QMetaObject::invokeMethod(combo, "activated", Q_ARG(int, combo->currentIndex()));
             };
             tabs->setCurrentIndex(2);
-            bool preferences = filePreview && webFallback && defaultFileType && showTypeFilter && fileRoots
+            bool preferences = filePreview && webFallback && defaultFileType && enableFileFilters && fileRoots
                 && tabs->widget(2)->isAncestorOf(fileRoots);
             if (preferences) {
-                preferences = filePreview->currentData().toInt() == 8 && showTypeFilter->isChecked();
+                preferences = filePreview->currentData().toInt() == 8 && enableFileFilters->isChecked();
                 select(filePreview, 20);
                 select(filePreview, 20);
                 select(webFallback, QStringLiteral("empty"));
                 select(defaultFileType, QStringLiteral("pic"));
-                showTypeFilter->click();
+                enableFileFilters->click();
                 SettingsDialog reopened;
                 reopened.openAt(2, 2);
                 const auto* reopenedPreview = reopened.findChild<QComboBox*>("settingsFilePreview");
                 preferences = preferences && reopenedPreview && reopenedPreview->currentData().toInt() == 20
                     && read("search/webFallback").toString() == QStringLiteral("empty")
                     && read("search/defaultFileType").toString() == QStringLiteral("pic")
-                    && !read("search/showTypeFilter").toBool() && preferenceChanges == 4 && rescans == 0;
+                    && !read(QLatin1String(FileFilters::enabledKey), true).toBool()
+                    && !defaultFileType->isEnabled() && preferenceChanges == 4 && rescans == 0;
             }
             say("搜索偏好即时保存、重开保留且无需重扫", preferences, QString());
             const int oldDepth = read("apps/depth", 3).toInt();
@@ -1418,20 +1433,109 @@ int runConfigChecks()
             applyIndex->click();
             applyIndex->click();
             say("应用索引只重扫一次", read("apps/depth").toInt() == depth->value() && rescans == 1, QString());
-            bool fileRules = fileRoots && fileExclusions;
-            if (fileRules) {
-                fileRoots->setPlainText(QStringLiteral("relative-folder"));
-                applyIndex->click();
-                fileRules = rescans == 1 && read("index/roots").toStringList().isEmpty();
-                fileRoots->setPlainText(QStringLiteral("T:/fixture/target\n//fixture-host/share"));
-                fileExclusions->setPlainText(QStringLiteral("sandbox-cache"));
-                applyIndex->click();
-                fileRules = fileRules && rescans == 2
-                    && read("index/roots").toStringList()
-                        == QStringList{QStringLiteral("T:/fixture/target"), QStringLiteral("//fixture-host/share")}
-                    && read("index/exclusions").toStringList() == QStringList{QStringLiteral("sandbox-cache")};
-            }
-            say("文件索引接受本地和共享路径并拒绝相对路径", fileRules, QString());
+            const auto visitModal = [&dialog](QPushButton* button, const QString& name, auto visit) {
+                if (!button) return false;
+                bool passed = false;
+                QTimer timer;
+                timer.setSingleShot(true);
+                QObject::connect(&timer, &QTimer::timeout, &dialog, [&] {
+                    auto* modal = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                    if (!modal) return;
+                    if (modal->objectName() == name) passed = visit(modal);
+                    if (modal->isVisible()) modal->reject();
+                });
+                timer.start(0);
+                button->click();
+                return passed;
+            };
+            say("指令弹窗覆盖全部类型别名、后缀和字段",
+                visitModal(filterHelp, "fileFilterHelpDialog", [](QDialog* modal) {
+                    const auto* viewer = modal->findChild<QPlainTextEdit*>();
+                    if (!viewer || !viewer->isReadOnly()) return false;
+                    const auto help = viewer->toPlainText();
+                    return std::all_of(FileFilters::options().cbegin(), FileFilters::options().cend(),
+                        [&](const auto& type) {
+                            const auto alias = QStringLiteral("%1  ·  %2").arg(type.label, type.id);
+                            return help.contains(type.pinyin.isEmpty() ? alias : alias + QStringLiteral("  ·  ") + type.pinyin);
+                        })
+                        && help.contains("ext:tar.gz") && help.contains("png|jpg|mp4")
+                        && help.contains("path:") && help.contains("name:");
+                }), QString());
+            say("设置摘要单行，详情弹窗包含完整索引状态",
+                indexSummary && !indexSummary->text().contains('\n') &&
+                visitModal(indexDetails, "fileIndexDetailsDialog", [](QDialog* modal) {
+                    const auto* viewer = modal->findChild<QPlainTextEdit*>();
+                    return viewer && viewer->isReadOnly()
+                        && viewer->toPlainText() == FileIndexer::instance().indexStatus(true);
+                }), QString());
+            const auto editRules = [&](QPushButton* button, const QString& name, const QString& invalid,
+                                       const QStringList& valid, bool save) {
+                return visitModal(button, name, [&](QDialog* modal) {
+                    auto* input = modal->findChild<QLineEdit*>("indexRuleInput");
+                    auto* add = modal->findChild<QPushButton*>("indexRuleAdd");
+                    auto* list = modal->findChild<QListWidget*>("indexRuleList");
+                    auto* remove = modal->findChild<QPushButton*>("indexRuleRemove");
+                    auto* edit = modal->findChild<QPushButton*>("indexRuleEdit");
+                    auto* box = modal->findChild<QDialogButtonBox*>();
+                    if (!input || !add || !list || !remove || !edit || !box || list->count() != 0) return false;
+                    input->setText(invalid);
+                    add->click();
+                    const auto* message = modal->findChild<QLabel*>("indexRuleMessage");
+                    const bool rejected = list->count() == 0 && message && !message->text().isEmpty();
+                    for (const auto& value : valid) {
+                        input->setText(value);
+                        add->click();
+                    }
+                    input->setText(valid.first());
+                    add->click();
+                    const bool duplicateRejected = list->count() == valid.size();
+                    input->clear();
+                    input->setText(valid.first() + QStringLiteral("-remove"));
+                    add->click();
+                    remove->click();
+                    const bool removed = list->count() == valid.size();
+                    list->setCurrentRow(0);
+                    edit->click();
+                    auto* editor = list->findChild<QLineEdit*>();
+                    bool edited = false;
+                    if (editor) {
+                        const QString original = list->item(0)->text();
+                        editor->setText(original + QStringLiteral("-edited"));
+                        QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+                        QCoreApplication::sendEvent(editor, &enter);
+                        QCoreApplication::processEvents();
+                        edited = list->item(0)->text() == original + QStringLiteral("-edited");
+                        list->item(0)->setText(original);
+                    }
+                    box->button(save ? QDialogButtonBox::Ok : QDialogButtonBox::Cancel)->click();
+                    return rejected && duplicateRejected && removed && edited && !modal->isVisible();
+                });
+            };
+            const QStringList paths{"T:/fixture/target", "//fixture-host/share"};
+            const auto rootsDialog = QStringLiteral("fileRootsDialog");
+            const bool cancelled = editRules(fileRoots, rootsDialog, "relative-folder", paths, false) && !applyIndex->isEnabled();
+            const bool rootsDraft = editRules(fileRoots, rootsDialog, "relative-folder", paths, true);
+            const bool exclusionsDraft = editRules(fileExclusions, "fileExclusionsDialog", "bad/name",
+                                                   {QStringLiteral("sandbox-cache")}, true);
+            const bool pending = applyIndex->isEnabled() && rescans == 1 && read("index/roots").toStringList().isEmpty();
+            applyIndex->click();
+            applyIndex->click();
+            say("列表校验盘符、UNC、排除名称和重复项，取消保留草稿，统一应用一次",
+                cancelled && rootsDraft && exclusionsDraft && pending && rescans == 2
+                    && read("index/roots").toStringList() == paths
+                    && read("index/exclusions").toStringList() == QStringList{QStringLiteral("sandbox-cache")}, QString());
+            const bool editedDraft = visitModal(fileRoots, rootsDialog, [](QDialog* modal) {
+                auto* list = modal->findChild<QListWidget*>("indexRuleList");
+                auto* box = modal->findChild<QDialogButtonBox*>();
+                if (!list || list->count() != 2 || !box) return false;
+                list->item(0)->setText(QStringLiteral("T:\\fixture\\draft"));
+                box->button(QDialogButtonBox::Ok)->click();
+                return !modal->isVisible();
+            });
+            const bool pendingDiscard = applyIndex->isEnabled();
+            discard->click();
+            say("放弃更改恢复已保存的索引列表", editedDraft && pendingDiscard && !applyIndex->isEnabled()
+                && read("index/roots").toStringList() == paths && rescans == 2, QString());
 
             auto fixture = PinnedApps::config();
             PinnedApp hidden;

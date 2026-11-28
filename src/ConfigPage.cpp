@@ -898,40 +898,44 @@ ConfigPage::ConfigPage(QWidget* parent)
     m_engine->addItem("Google", "google");
     m_engine->addItem("必应", "bing");
     m_engine->addItem("DuckDuckGo", "duckduckgo");
-    const auto addSearchChoice = [](QFormLayout* form, const QString& label, QComboBox* combo) {
+    const auto addSearchControl = [](QFormLayout* form, const QString& label, QWidget* control) {
         auto* row = new QHBoxLayout;
         row->addStretch(1);
-        combo->setMinimumWidth(170);
-        row->addWidget(combo);
+        control->setMinimumWidth(170);
+        row->addWidget(control);
         form->addRow(label, row);
     };
-    addSearchChoice(searchLayout, QStringLiteral("默认搜索引擎"), m_engine);
+    addSearchControl(searchLayout, QStringLiteral("默认搜索引擎"), m_engine);
     m_filePreview = new SettingsComboBox(search);
     m_filePreview->setObjectName(QStringLiteral("settingsFilePreview"));
     for (const int count : {8, 12, 20})
         m_filePreview->addItem(QStringLiteral("%1 条").arg(count), count);
-    addSearchChoice(searchLayout, QStringLiteral("综合搜索文件预览"), m_filePreview);
+    addSearchControl(searchLayout, QStringLiteral("综合搜索文件预览"), m_filePreview);
     m_webFallback = new SettingsComboBox(search);
     m_webFallback->setObjectName(QStringLiteral("settingsWebFallback"));
     m_webFallback->addItem(QStringLiteral("始终显示"), "always");
     m_webFallback->addItem(QStringLiteral("本地无结果时显示"), "empty");
     m_webFallback->addItem(QStringLiteral("关闭"), "off");
-    addSearchChoice(searchLayout, QStringLiteral("网页搜索兜底"), m_webFallback);
+    addSearchControl(searchLayout, QStringLiteral("网页搜索兜底"), m_webFallback);
 
     auto* filterGroup = new QGroupBox(QStringLiteral("文件筛选"), searchBody);
     auto* filterLayout = new QFormLayout(filterGroup);
-    m_showTypeFilter = new QCheckBox(QStringLiteral("在启动器显示文件类型筛选"), filterGroup);
-    m_showTypeFilter->setObjectName(QStringLiteral("settingsShowTypeFilter"));
-    filterLayout->addRow(m_showTypeFilter);
+    m_enableFileFilters = new QCheckBox(QStringLiteral("启用文件筛选指令"), filterGroup);
+    m_enableFileFilters->setObjectName(QStringLiteral("settingsEnableFileFilters"));
+    auto* filterHelp = new QPushButton(QStringLiteral("查看筛选指令…"), filterGroup);
+    filterHelp->setObjectName(QStringLiteral("settingsFileFilterHelp"));
+    auto* filterControls = new QHBoxLayout;
+    filterControls->addWidget(m_enableFileFilters);
+    filterControls->addStretch(1);
+    filterControls->addWidget(filterHelp);
+    filterLayout->addRow(filterControls);
+    connect(filterHelp, &QPushButton::clicked, this, &ConfigPage::showSearchHelp);
     m_defaultFileType = new SettingsComboBox(filterGroup);
     m_defaultFileType->setObjectName(QStringLiteral("settingsDefaultFileType"));
     for (const auto& option : FileFilters::options())
         m_defaultFileType->addItem(option.label, option.id);
-    addSearchChoice(filterLayout, QStringLiteral("文件视图默认类型"), m_defaultFileType);
-    auto* syntaxExamples = new QLabel(QStringLiteral("类型筛选  type:图片、报告 | 图片\n后缀筛选  ext:png;jpg;mp4、旅行 png|jpg|mp4"), filterGroup);
-    syntaxExamples->setObjectName(QStringLiteral("muted"));
-    syntaxExamples->setWordWrap(true);
-    filterLayout->addRow(syntaxExamples);
+    addSearchControl(filterLayout, QStringLiteral("文件视图默认类型"), m_defaultFileType);
+    connect(m_enableFileFilters, &QCheckBox::toggled, m_defaultFileType, &QComboBox::setEnabled);
 
     auto* panelGroup = new QGroupBox(QStringLiteral("面板"), body);
     auto* panelLayout = new QFormLayout(panelGroup);
@@ -969,38 +973,44 @@ ConfigPage::ConfigPage(QWidget* parent)
     m_refreshHours = new QSpinBox(index);
     m_refreshHours->setRange(0, 168);
     m_refreshHours->setSuffix(" 小时");
-    indexLay->addRow("扫描间隔（0 = 不自动）：", m_refreshHours);
+    addSearchControl(indexLay, QStringLiteral("扫描间隔"), m_refreshHours);
+    m_refreshHours->setSpecialValueText(QStringLiteral("不自动扫描"));
     m_maxEntries = new QSpinBox(index);
     m_maxEntries->setRange(100000, 20000000);
     m_maxEntries->setSingleStep(500000);
     m_maxEntries->setGroupSeparatorShown(true);
-    indexLay->addRow("每卷深索引条目上限：", m_maxEntries);
-    m_fileRoots = new QPlainTextEdit(index);
-    m_fileRoots->setObjectName(QStringLiteral("settingsFileRoots"));
-    m_fileRoots->setMaximumHeight(72);
-    m_fileRoots->setTabChangesFocus(true);
-    m_fileRoots->setPlaceholderText(QStringLiteral("每行一个绝对路径，支持网络共享"));
-    m_fileRoots->setToolTip(QStringLiteral("显式添加的目录可位于默认排除目录下。快索引合计最多 20 万条。"));
-    indexLay->addRow(QStringLiteral("附加文件目录"), m_fileRoots);
-    m_fileExclusions = new QPlainTextEdit(index);
-    m_fileExclusions->setObjectName(QStringLiteral("settingsFileExclusions"));
-    m_fileExclusions->setMaximumHeight(54);
-    m_fileExclusions->setTabChangesFocus(true);
-    m_fileExclusions->setPlaceholderText(QStringLiteral("每行一个要额外排除的名称"));
-    indexLay->addRow(QStringLiteral("额外排除名称"), m_fileExclusions);
-    m_indexStatus = new QLabel(index);
-    m_indexStatus->setTextFormat(Qt::PlainText);
-    m_indexStatus->setWordWrap(true);
-    m_indexStatus->setObjectName(QStringLiteral("settingsFileIndexStatus"));
-    indexLay->addRow(m_indexStatus);
-    auto& files = FileIndexer::instance();
-    const auto updateIndexStatus = [this] {
-        m_indexStatus->setText(FileIndexer::instance().indexStatus(true));
+    addSearchControl(indexLay, QStringLiteral("每卷深索引条目上限"), m_maxEntries);
+    const auto indexRow = [indexLay](const QString& label, QLabel* summary, QPushButton* button) {
+        auto* row = new QHBoxLayout;
+        if (summary->objectName().isEmpty()) summary->setObjectName(QStringLiteral("muted"));
+        summary->setTextFormat(Qt::PlainText);
+        row->addWidget(summary);
+        row->addStretch(1);
+        button->setMinimumWidth(112);
+        row->addWidget(button);
+        indexLay->addRow(label, row);
     };
-    connect(&files, &FileIndexer::indexingStarted, this, updateIndexStatus);
-    connect(&files, &FileIndexer::indexingFinished, this, updateIndexStatus);
-    connect(&files, &FileIndexer::directoryStatusChanged, this, updateIndexStatus);
-    updateIndexStatus();
+    m_fileRootsCount = new QLabel(index);
+    auto* manageRoots = new QPushButton(QStringLiteral("管理目录…"), index);
+    manageRoots->setObjectName(QStringLiteral("settingsManageFileRoots"));
+    indexRow(QStringLiteral("附加文件目录"), m_fileRootsCount, manageRoots);
+    connect(manageRoots, &QPushButton::clicked, this, [this] { editIndexRules(true); });
+    m_fileExclusionsCount = new QLabel(index);
+    auto* manageExclusions = new QPushButton(QStringLiteral("管理排除…"), index);
+    manageExclusions->setObjectName(QStringLiteral("settingsManageFileExclusions"));
+    indexRow(QStringLiteral("额外排除名称"), m_fileExclusionsCount, manageExclusions);
+    connect(manageExclusions, &QPushButton::clicked, this, [this] { editIndexRules(false); });
+    m_indexStatus = new QLabel(index);
+    m_indexStatus->setObjectName(QStringLiteral("settingsFileIndexStatus"));
+    auto* indexDetails = new QPushButton(QStringLiteral("查看详情…"), index);
+    indexDetails->setObjectName(QStringLiteral("settingsFileIndexDetails"));
+    indexRow(QStringLiteral("索引状态"), m_indexStatus, indexDetails);
+    connect(indexDetails, &QPushButton::clicked, this, &ConfigPage::showIndexDetails);
+    auto& files = FileIndexer::instance();
+    connect(&files, &FileIndexer::indexingStarted, this, &ConfigPage::refreshIndexStatus);
+    connect(&files, &FileIndexer::indexingFinished, this, &ConfigPage::refreshIndexStatus);
+    connect(&files, &FileIndexer::directoryStatusChanged, this, &ConfigPage::refreshIndexStatus);
+    refreshIndexStatus();
 
     auto* appDirs = new QGroupBox("应用搜索的额外项目", searchBody);
     auto* appLay = new QFormLayout(appDirs);
@@ -1043,9 +1053,6 @@ ConfigPage::ConfigPage(QWidget* parent)
     m_appInfo->setObjectName("muted");
     m_appInfo->setWordWrap(true);
     appLay->addRow("当前：", m_appInfo);
-    m_applyIndex = new QPushButton(QStringLiteral("应用索引设置"), appDirs);
-    m_applyIndex->setObjectName(QStringLiteral("applyIndex"));
-    appLay->addRow(QString(), m_applyIndex);
     connect(addRoot, &QPushButton::clicked, this, &ConfigPage::addAppRoot);
     connect(addExe, &QPushButton::clicked, this, &ConfigPage::addAppExe);
     connect(delRoot, &QPushButton::clicked, this, &ConfigPage::removeAppRoot);
@@ -1307,6 +1314,13 @@ ConfigPage::ConfigPage(QWidget* parent)
     m_discard->setFocusPolicy(Qt::TabFocus);
     m_discard->setAutoDefault(false);
     btnLay->addWidget(m_discard);
+    m_applyIndex = new QPushButton(QStringLiteral("应用索引设置"), footer);
+    m_applyIndex->setObjectName(QStringLiteral("applyIndex"));
+    m_applyIndex->setVisible(tabs->currentWidget() == searchScroll);
+    btnLay->addWidget(m_applyIndex);
+    connect(tabs, &QTabWidget::currentChanged, this, [this, tabs, searchScroll] {
+        m_applyIndex->setVisible(tabs->currentWidget() == searchScroll);
+    });
     lay->addWidget(general);
     lay->addWidget(panelGroup);
     lay->addWidget(downloads);
@@ -1348,7 +1362,7 @@ ConfigPage::ConfigPage(QWidget* parent)
     bindCheck(m_favorites, "ui/favoritesOnEmpty", true);
     bindCheck(m_autoUpdate, "store/autoUpdate", false);
     bindCheck(m_archiveProgress, "ui/archiveProgress", false);
-    bindCheck(m_showTypeFilter, "search/showTypeFilter", true, true);
+    bindCheck(m_enableFileFilters, FileFilters::enabledKey, true, true);
     const auto bindSearchCombo = [this](QComboBox* combo, const QString& key) {
         connect(combo, &QComboBox::activated, this, [this, combo, key] {
             const auto saved = QSettings(Utils::dataDir() + "/config.ini", QSettings::IniFormat)
@@ -1432,8 +1446,6 @@ ConfigPage::ConfigPage(QWidget* parent)
     for (auto* spin : {m_gridRows, m_gridColumns, m_refreshHours, m_maxEntries, m_appDepth})
         connect(spin, &QSpinBox::valueChanged, this, &ConfigPage::updateDraftStatus);
     connect(m_deep, &QCheckBox::toggled, this, &ConfigPage::updateDraftStatus);
-    for (auto* field : {m_fileRoots, m_fileExclusions})
-        connect(field, &QPlainTextEdit::textChanged, this, &ConfigPage::updateDraftStatus);
     for (auto* field : {m_capDir, m_recDir})
         connect(field, &QLineEdit::textChanged, this, &ConfigPage::updateDraftStatus);
     connect(m_appRoots->model(), &QAbstractItemModel::rowsInserted, this, &ConfigPage::updateDraftStatus);
@@ -1505,7 +1517,8 @@ void ConfigPage::load()
     loadSearchCombo(m_filePreview, QStringLiteral("search/filePreview"));
     loadSearchCombo(m_webFallback, QStringLiteral("search/webFallback"));
     loadSearchCombo(m_defaultFileType, QStringLiteral("search/defaultFileType"));
-    m_showTypeFilter->setChecked(cfg.value("search/showTypeFilter", true).toBool());
+    m_enableFileFilters->setChecked(cfg.value(QLatin1String(FileFilters::enabledKey), true).toBool());
+    m_defaultFileType->setEnabled(m_enableFileFilters->isChecked());
     m_favorites->setChecked(cfg.value("ui/favoritesOnEmpty", true).toBool());
     m_gridColumns->setValue(hotaruCfg.gridColumns);
     m_gridRows->setValue(hotaruCfg.gridRows);
@@ -1513,11 +1526,10 @@ void ConfigPage::load()
     m_deep->setChecked(cfg.value("index/deep", true).toBool());
     m_refreshHours->setValue(cfg.value("index/refreshHours", 6).toInt());
     m_maxEntries->setValue(cfg.value("index/maxEntries", 5000000).toInt());
-    auto fileRoots = cfg.value("index/roots").toStringList();
-    for (QString& path : fileRoots)
-        path = QDir::toNativeSeparators(path);
-    m_fileRoots->setPlainText(fileRoots.join('\n'));
-    m_fileExclusions->setPlainText(cfg.value("index/exclusions").toStringList().join('\n'));
+    m_fileRoots = cfg.value("index/roots").toStringList();
+    for (QString& path : m_fileRoots)
+        path = QDir::fromNativeSeparators(path);
+    m_fileExclusions = cfg.value("index/exclusions").toStringList();
     m_appDepth->setValue(cfg.value("apps/depth", 3).toInt());
     m_appRoots->clear();
     for (const QString& r : cfg.value("apps/roots").toStringList())
@@ -1737,6 +1749,225 @@ void ConfigPage::saveText(QLineEdit* field, const char* key)
     updateDraftStatus();
 }
 
+namespace {
+
+QPlainTextEdit* readOnlySearchDetails(QDialog& dialog)
+{
+    dialog.resize(640, 460);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* text = new QPlainTextEdit(&dialog);
+    text->setReadOnly(true);
+    text->setTabChangesFocus(true);
+    text->setAccessibleName(dialog.windowTitle());
+    layout->addWidget(text, 1);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    buttons->button(QDialogButtonBox::Close)->setText(QStringLiteral("关闭"));
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    return text;
+}
+
+QString indexRuleError(const QStringList& values, bool paths)
+{
+    if (paths && values.size() > 48)
+        return QStringLiteral("最多添加 48 个目录。");
+    static const QRegularExpression absolute(QStringLiteral(R"(^(?:[A-Za-z]:/|//[^/]+/[^/]+(?:/|$)))"));
+    for (const auto& value : values) {
+        if (paths && (!absolute.match(value).hasMatch() || value.contains('?') || value.contains('*')))
+            return QStringLiteral("请输入磁盘或网络共享的绝对目录。");
+        if (!paths && (value.contains('/') || value.contains('\\') || value.contains('*') || value.contains('?')))
+            return QStringLiteral("请输入完整的排除名称。");
+    }
+    return {};
+}
+
+} // namespace
+
+void ConfigPage::showSearchHelp()
+{
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("fileFilterHelpDialog"));
+    dialog.setWindowTitle(QStringLiteral("搜索筛选指令"));
+    auto* text = readOnlySearchDetails(dialog);
+    QStringList lines{
+        QStringLiteral("文件类型"),
+        QStringLiteral("输入 type:图片 或 报告 | 图片。类型可单独使用。"),
+        QString()
+    };
+    for (const auto& option : FileFilters::options()) {
+        QString entry = QStringLiteral("%1  ·  %2").arg(option.label, option.id);
+        if (!option.pinyin.isEmpty()) entry += QStringLiteral("  ·  ") + option.pinyin;
+        if (!option.extensions.isEmpty())
+            entry += QStringLiteral("\n    后缀  ") + option.extensions.join(QStringLiteral("、"));
+        lines << entry;
+    }
+    lines << QString() << QStringLiteral("后缀、路径与名称")
+          << QStringLiteral("后缀  报告 ext:pdf  ·  旅行 ext:png;jpg;mp4  ·  旅行 png|jpg|mp4")
+          << QStringLiteral("复合后缀  ext:tar.gz")
+          << QStringLiteral("路径  path:\"D:/项目资料\"")
+          << QStringLiteral("精确名称  name:\"项目报告.pdf\"")
+          << QStringLiteral("短语  \"项目 报告\"")
+          << QStringLiteral("示例  \"项目 报告\" type:图片 ext:png;jpg")
+          << QString()
+          << QStringLiteral("多个后缀匹配任意一项。类型、后缀、路径和关键字可组合使用。")
+          << QStringLiteral("在文件结果页按 Esc 清除类型筛选并返回综合搜索。");
+    text->setPlainText(lines.join('\n'));
+    Theme::bindModal(&dialog, true);
+    dialog.exec();
+}
+
+void ConfigPage::refreshIndexStatus()
+{
+    m_indexStatus->setText(FileIndexer::instance().indexStatus().section('\n', 0, 0));
+}
+
+void ConfigPage::showIndexDetails()
+{
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("fileIndexDetailsDialog"));
+    dialog.setWindowTitle(QStringLiteral("文件索引详情"));
+    auto* text = readOnlySearchDetails(dialog);
+    auto& files = FileIndexer::instance();
+    const auto update = [&files, text] {
+        const QString status = files.indexStatus(true);
+        if (text->toPlainText() != status) text->setPlainText(status);
+    };
+    connect(&files, &FileIndexer::indexingStarted, &dialog, update);
+    connect(&files, &FileIndexer::indexingFinished, &dialog, update);
+    connect(&files, &FileIndexer::directoryStatusChanged, &dialog, update);
+    update();
+    Theme::bindModal(&dialog, true);
+    dialog.exec();
+}
+
+void ConfigPage::editIndexRules(bool paths)
+{
+    auto& draft = paths ? m_fileRoots : m_fileExclusions;
+    QDialog dialog(this);
+    dialog.setObjectName(paths ? QStringLiteral("fileRootsDialog") : QStringLiteral("fileExclusionsDialog"));
+    dialog.setWindowTitle(paths ? QStringLiteral("附加文件目录") : QStringLiteral("额外排除名称"));
+    dialog.resize(620, 380);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* list = new QListWidget(&dialog);
+    list->setObjectName(QStringLiteral("indexRuleList"));
+    list->setAccessibleName(dialog.windowTitle());
+    const auto append = [list, paths](const QString& value) {
+        auto* item = new QListWidgetItem(paths ? QDir::toNativeSeparators(value) : value, list);
+        item->setFlags(item->flags() | Qt::ItemIsEditable);
+        return item;
+    };
+    for (const auto& value : std::as_const(draft)) append(value);
+    layout->addWidget(list, 1);
+    auto* entry = new QLineEdit(&dialog);
+    entry->setObjectName(QStringLiteral("indexRuleInput"));
+    entry->setAccessibleName(paths ? QStringLiteral("目录路径") : QStringLiteral("排除名称"));
+    entry->setPlaceholderText(paths ? QStringLiteral("绝对目录路径，支持网络共享") : QStringLiteral("输入完整名称，例如 sandbox-cache"));
+    auto* inputs = new QHBoxLayout;
+    inputs->addWidget(entry, 1);
+    auto* add = new QPushButton(QStringLiteral("添加"), &dialog);
+    add->setObjectName(QStringLiteral("indexRuleAdd"));
+    add->setAutoDefault(false);
+    inputs->addWidget(add);
+    layout->addLayout(inputs);
+    auto* message = new QLabel(&dialog);
+    message->setTextFormat(Qt::PlainText);
+    message->setWordWrap(true);
+    message->setObjectName(QStringLiteral("indexRuleMessage"));
+    message->setVisible(false);
+    layout->addWidget(message);
+    const auto showError = [message](const QString& error) {
+        message->setText(error);
+        message->setVisible(!error.isEmpty());
+    };
+    connect(entry, &QLineEdit::textEdited, &dialog, [showError] { showError({}); });
+    const auto values = [list, paths] {
+        QStringList result;
+        for (int row = 0; row < list->count(); ++row) {
+            const QString raw = list->item(row)->text().trimmed();
+            const QString value = paths ? QDir::fromNativeSeparators(raw) : raw;
+            if (!value.isEmpty() && !result.contains(value, Qt::CaseInsensitive))
+                result << value;
+        }
+        return result;
+    };
+    const auto addEntry = [&] {
+        const QString raw = entry->text().trimmed();
+        if (raw.isEmpty())
+            return true;
+        const QString value = paths ? QDir::fromNativeSeparators(raw) : raw;
+        auto proposed = values();
+        if (proposed.contains(value, Qt::CaseInsensitive)) {
+            showError(QStringLiteral("该条目已在列表中。"));
+            return false;
+        }
+        proposed << value;
+        if (const auto error = indexRuleError(proposed, paths); !error.isEmpty()) {
+            showError(error);
+            return false;
+        }
+        list->setCurrentItem(append(value));
+        entry->clear();
+        showError({});
+        return true;
+    };
+    connect(add, &QPushButton::clicked, &dialog, addEntry);
+    connect(entry, &QLineEdit::returnPressed, &dialog, addEntry);
+    if (paths) {
+        auto* browse = new QPushButton(QStringLiteral("浏览…"), &dialog);
+        browse->setAutoDefault(false);
+        inputs->insertWidget(1, browse);
+        connect(browse, &QPushButton::clicked, &dialog, [&] {
+            const auto folder = QFileDialog::getExistingDirectory(&dialog, QStringLiteral("选择附加目录"));
+            if (folder.isEmpty()) return;
+            entry->setText(QDir::toNativeSeparators(folder));
+            addEntry();
+        });
+    }
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("确定"));
+    buttons->button(QDialogButtonBox::Ok)->setAutoDefault(false);
+    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
+    auto* actions = new QHBoxLayout;
+    auto* remove = new QPushButton(QStringLiteral("移除选中"), &dialog);
+    remove->setObjectName(QStringLiteral("indexRuleRemove"));
+    remove->setAutoDefault(false);
+    remove->setEnabled(false);
+    auto* edit = new QPushButton(QStringLiteral("编辑选中"), &dialog);
+    edit->setObjectName(QStringLiteral("indexRuleEdit"));
+    edit->setAutoDefault(false);
+    edit->setEnabled(false);
+    actions->addWidget(edit);
+    actions->addWidget(remove);
+    actions->addStretch(1);
+    actions->addWidget(buttons);
+    layout->addLayout(actions);
+    connect(list, &QListWidget::currentItemChanged, &dialog, [remove, edit](QListWidgetItem* current) {
+        remove->setEnabled(current != nullptr);
+        edit->setEnabled(current != nullptr);
+    });
+    connect(edit, &QPushButton::clicked, &dialog, [list] {
+        if (auto* item = list->currentItem()) list->editItem(item);
+    });
+    connect(remove, &QPushButton::clicked, &dialog, [&] {
+        delete list->takeItem(list->currentRow());
+        showError({});
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        if (!addEntry()) return;
+        const auto updated = values();
+        if (const auto error = indexRuleError(updated, paths); !error.isEmpty()) {
+            showError(error);
+            return;
+        }
+        draft = updated;
+        dialog.accept();
+    });
+    Theme::bindModal(&dialog, true);
+    if (draft.isEmpty()) entry->setFocus();
+    if (dialog.exec() == QDialog::Accepted) updateDraftStatus();
+}
+
 QVariantMap ConfigPage::indexValues() const
 {
     QStringList roots;
@@ -1745,23 +1976,11 @@ QVariantMap ConfigPage::indexValues() const
         if (!path.isEmpty())
             roots.append(QDir::fromNativeSeparators(path));
     }
-    const auto lines = [](const QPlainTextEdit* field, bool paths) {
-        QStringList values;
-        for (const auto& raw : field->toPlainText().split('\n')) {
-            const auto value = raw.trimmed();
-            if (value.isEmpty())
-                continue;
-            const auto normalized = paths ? QDir::fromNativeSeparators(value) : value;
-            if (!values.contains(normalized, Qt::CaseInsensitive))
-                values << normalized;
-        }
-        return values;
-    };
     return {{QStringLiteral("index/deep"), m_deep->isChecked()},
             {QStringLiteral("index/maxEntries"), m_maxEntries->value()},
             {QStringLiteral("index/refreshHours"), m_refreshHours->value()},
-            {QStringLiteral("index/roots"), lines(m_fileRoots, true)},
-            {QStringLiteral("index/exclusions"), lines(m_fileExclusions, false)},
+            {QStringLiteral("index/roots"), m_fileRoots},
+            {QStringLiteral("index/exclusions"), m_fileExclusions},
             {QStringLiteral("apps/roots"), roots},
             {QStringLiteral("apps/depth"), m_appDepth->value()}};
 }
@@ -1774,6 +1993,8 @@ void ConfigPage::updateDraftStatus()
     const bool text = m_installPath->isModified() || m_proxy->isModified() || m_storeMirrors->isModified();
     m_applyGrid->setEnabled(grid);
     m_applyIndex->setEnabled(index);
+    m_fileRootsCount->setText(QStringLiteral("%1 项").arg(m_fileRoots.size()));
+    m_fileExclusionsCount->setText(QStringLiteral("%1 项").arg(m_fileExclusions.size()));
     m_applyPaths->setEnabled(paths);
     m_discard->setVisible(grid || index || paths || text);
 }
@@ -1822,18 +2043,13 @@ void ConfigPage::applyIndex()
         return;
 
     const auto fileRoots = values.value(QStringLiteral("index/roots")).toStringList();
-    static const QRegularExpression absolute(QStringLiteral(R"(^(?:[A-Za-z]:/|//[^/]+/[^/]+(?:/|$)))"));
-    if (fileRoots.size() > 48 || std::any_of(fileRoots.cbegin(), fileRoots.cend(), [&](const QString& path) {
-            return !absolute.match(path).hasMatch() || path.contains('?') || path.contains('*');
-        })) {
-        showResult(QStringLiteral("请填写磁盘或网络共享的绝对目录，最多 48 项。"), true);
+    if (const auto error = indexRuleError(fileRoots, true); !error.isEmpty()) {
+        showResult(error, true);
         return;
     }
     const auto exclusions = values.value(QStringLiteral("index/exclusions")).toStringList();
-    if (std::any_of(exclusions.cbegin(), exclusions.cend(), [](const QString& name) {
-            return name.contains('/') || name.contains('\\') || name.contains('*') || name.contains('?');
-        })) {
-        showResult(QStringLiteral("排除项请填写完整名称，可逐行添加。"), true);
+    if (const auto error = indexRuleError(exclusions, false); !error.isEmpty()) {
+        showResult(error, true);
         return;
     }
     QSettings config(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
@@ -2246,7 +2462,7 @@ void ConfigPage::onClearIndexCache()
 {
     QString error;
     const bool cleared = FileIndexer::instance().clearCache(&error);
-    m_indexStatus->setText(FileIndexer::instance().indexStatus(true));
+    refreshIndexStatus();
     if (!cleared) {
         showResult(error, true);
         return;
