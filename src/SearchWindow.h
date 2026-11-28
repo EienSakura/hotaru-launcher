@@ -117,6 +117,8 @@ private:
     void scheduleSearch();
     void runSearch();
     void startFileSearch(const QString& q);   // 深索引搜索放到线程池，别卡输入
+    void showFileFilters();
+    void addWebFallback(const QString& query);
     void updateFileResults(const QVector<FileEntry>& files, bool hasMore, int previouslyShown);
     void leaveFileResults();
     void rebuildList();
@@ -191,6 +193,14 @@ private:
     int m_fileLimit = 0;
     bool m_returnToMore = false;
     QString m_fileQuery;
+    QString m_selectedFileType;
+    QString m_defaultFileType;
+    QString m_fileTypeLabel;
+    QString m_webFallbackMode;
+    QToolButton* m_fileFilter = nullptr;
+    int m_filePreview = 8;
+    bool m_fileViewRequested = false;
+    bool m_interpretFileFilters = true;
     QString m_pendingFileQuery;
     quint64 m_pendingFileSeq = 0;
 

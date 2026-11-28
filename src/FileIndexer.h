@@ -52,6 +52,13 @@ public:
     QVector<FileEntry> search(const QString& query, int limit) const;
     QVector<FileEntry> search(const QString& query, int limit, int reserveFolders) const;
     SearchPage searchPage(const QString& query, int limit, int reserveFolders = 0) const;
+    SearchPage searchPage(const QString& query, int limit, int reserveFolders, const QString& defaultType,
+                          bool interpretFilters = true) const;
+    struct TypeExpression {
+        QString remainder;
+        QStringList types;
+    };
+    static TypeExpression typeExpression(const QString& query);
     static bool searchSelftest();
     static bool snapshotSelftest();
     static bool directorySelftest();

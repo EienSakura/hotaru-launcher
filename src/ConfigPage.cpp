@@ -1,4 +1,5 @@
 #include "ConfigPage.h"
+#include "FileFilters.h"
 #include "FileIndexer.h"
 #include <QPlainTextEdit>
 #include <QRegularExpression>
@@ -764,20 +765,19 @@ ConfigPage::ConfigPage(QWidget* parent)
     segments->setDrawBase(false);
     segments->addTab(QStringLiteral("通用"));
     segments->addTab(QStringLiteral("外观"));
+    segments->addTab(QStringLiteral("搜索"));
     header->addWidget(segments, 0, Qt::AlignVCenter);
     content->addLayout(header);
-    // 2026-10-20 他点名把配置页拆成两个 tab：通用 / 外观。
-    // 外观那一页眼下只有「夜间 / 日间」这一行，但它以后是所有跟长相有关的开关的落点 ——
-    // 继续挤在通用那张长列表里，下次加字号/密度就得再搬一次。
     auto* tabs = new QTabWidget(this);
     tabs->setObjectName(QStringLiteral("cfgTabs"));
     tabs->tabBar()->hide();
     connect(segments, &QTabBar::currentChanged, tabs, &QTabWidget::setCurrentIndex);
     connect(tabs, &QTabWidget::currentChanged, this, [segments, heading, subtitle](int index) {
         segments->setCurrentIndex(index);
-        heading->setText(index == 1 ? QStringLiteral("外观") : QStringLiteral("通用"));
-        subtitle->setText(index == 1 ? QStringLiteral("管理界面配色、启动器主题和固定软件。")
-                                     : QStringLiteral("管理启动、搜索和存放目录。"));
+        heading->setText(segments->tabText(index));
+        subtitle->setText(index == 2 ? QStringLiteral("管理结果显示、文件筛选和索引范围。")
+            : index == 1 ? QStringLiteral("管理界面配色、启动器主题和固定软件。")
+                         : QStringLiteral("管理启动和存放目录。"));
     });
     auto* scroller = new QScrollArea(tabs);
     scroller->setObjectName(QStringLiteral("cfgScroll"));
@@ -886,7 +886,12 @@ ConfigPage::ConfigPage(QWidget* parent)
                              "商店那一页会常驻一行说上次跑的结果（换了几颗、哪几颗没成）。换下来的那颗如果这个进程还加载着，"
                              "文件当场已经换好，界面要下次启动才用新的。");
     downloadsLayout->addRow(m_autoUpdate);
-    auto* search = new QGroupBox(QStringLiteral("搜索与面板"), body);
+    auto* searchBody = new QWidget;
+    searchBody->setObjectName(QStringLiteral("cfgBody"));
+    auto* searchPageLayout = new QVBoxLayout(searchBody);
+    searchPageLayout->setContentsMargins(0, 0, 4, 14);
+    searchPageLayout->setSpacing(12);
+    auto* search = new QGroupBox(QStringLiteral("结果显示"), searchBody);
     auto* searchLayout = new QFormLayout(search);
     m_engine = new SettingsComboBox(search);
     m_engine->addItem("百度", "baidu");
@@ -900,11 +905,40 @@ ConfigPage::ConfigPage(QWidget* parent)
     m_engine->setMinimumWidth(150);
     engineLay->addWidget(m_engine);
     searchLayout->addRow("默认搜索引擎：", engineRow);
-    m_favorites = new QCheckBox("呼出时显示常驻网格", search);
+    m_filePreview = new SettingsComboBox(search);
+    m_filePreview->setObjectName(QStringLiteral("settingsFilePreview"));
+    for (const int count : {8, 12, 20})
+        m_filePreview->addItem(QStringLiteral("%1 条").arg(count), count);
+    searchLayout->addRow(QStringLiteral("综合搜索文件预览"), m_filePreview);
+    m_webFallback = new SettingsComboBox(search);
+    m_webFallback->setObjectName(QStringLiteral("settingsWebFallback"));
+    m_webFallback->addItem(QStringLiteral("始终显示"), "always");
+    m_webFallback->addItem(QStringLiteral("本地无结果时显示"), "empty");
+    m_webFallback->addItem(QStringLiteral("关闭"), "off");
+    searchLayout->addRow(QStringLiteral("网页搜索兜底"), m_webFallback);
+
+    auto* filterGroup = new QGroupBox(QStringLiteral("文件筛选"), searchBody);
+    auto* filterLayout = new QFormLayout(filterGroup);
+    m_showTypeFilter = new QCheckBox(QStringLiteral("在启动器显示文件类型筛选"), filterGroup);
+    m_showTypeFilter->setObjectName(QStringLiteral("settingsShowTypeFilter"));
+    filterLayout->addRow(m_showTypeFilter);
+    m_defaultFileType = new SettingsComboBox(filterGroup);
+    m_defaultFileType->setObjectName(QStringLiteral("settingsDefaultFileType"));
+    for (const auto& option : FileFilters::options())
+        m_defaultFileType->addItem(option.label, option.id);
+    filterLayout->addRow(QStringLiteral("文件视图默认类型"), m_defaultFileType);
+    auto* syntaxExamples = new QLabel(QStringLiteral("类型筛选  type:图片、报告 | 图片\n后缀筛选  ext:png;jpg;mp4、旅行 png|jpg|mp4"), filterGroup);
+    syntaxExamples->setObjectName(QStringLiteral("muted"));
+    syntaxExamples->setWordWrap(true);
+    filterLayout->addRow(syntaxExamples);
+
+    auto* panelGroup = new QGroupBox(QStringLiteral("面板"), body);
+    auto* panelLayout = new QFormLayout(panelGroup);
+    m_favorites = new QCheckBox("呼出时显示常驻网格", panelGroup);
     m_favorites->setObjectName("showResidentGrid");
     m_favorites->setToolTip("打开：呼出时显示手动固定的软件和文件夹。\n"
                             "关闭：只显示搜索框，输入后展开搜索结果。");
-    searchLayout->addRow(m_favorites);
+    panelLayout->addRow(m_favorites);
 
     auto* shell = new QGroupBox("资源管理器右键菜单", this);
     m_shellGroup = shell;
@@ -927,7 +961,7 @@ ConfigPage::ConfigPage(QWidget* parent)
     m_shellInfo->setWordWrap(true);
     shellLay->addRow("当前：", m_shellInfo);
 
-    auto* index = new QGroupBox("定时扫描（文件索引刷新）", this);
+    auto* index = new QGroupBox("文件索引范围", searchBody);
     auto* indexLay = new QFormLayout(index);
     m_deep = new QCheckBox("启用全盘深度索引（后台进行，占用更多内存）", index);
     indexLay->addRow(m_deep);
@@ -967,7 +1001,7 @@ ConfigPage::ConfigPage(QWidget* parent)
     connect(&files, &FileIndexer::directoryStatusChanged, this, updateIndexStatus);
     updateIndexStatus();
 
-    auto* appDirs = new QGroupBox("应用搜索的额外项目", this);
+    auto* appDirs = new QGroupBox("应用搜索的额外项目", searchBody);
     auto* appLay = new QFormLayout(appDirs);
     // 这些是"启动器输名字要能搜到"的应用来源。两种条目：填文件夹 = 往里找若干层，
     // 只收看起来是主程序的那些 exe（子进程和命令行工具会被跳过）；点名填某个 exe = 一定要它，
@@ -1244,6 +1278,18 @@ ConfigPage::ConfigPage(QWidget* parent)
     appearanceScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     appearanceScroll->setWidget(appearancePage);
     tabs->addTab(appearanceScroll, QString::fromUtf8("外观"));
+    auto* searchScroll = new QScrollArea(tabs);
+    searchScroll->setObjectName(QStringLiteral("cfgScroll"));
+    searchScroll->setWidgetResizable(true);
+    searchScroll->setFrameShape(QFrame::NoFrame);
+    searchScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    searchScroll->setWidget(searchBody);
+    searchPageLayout->addWidget(search);
+    searchPageLayout->addWidget(filterGroup);
+    searchPageLayout->addWidget(index);
+    searchPageLayout->addWidget(appDirs);
+    searchPageLayout->addStretch(1);
+    tabs->addTab(searchScroll, QStringLiteral("搜索"));
 
     auto* footer = new QFrame(this);
     footer->setObjectName(QStringLiteral("settingsFooter"));
@@ -1261,13 +1307,11 @@ ConfigPage::ConfigPage(QWidget* parent)
     m_discard->setAutoDefault(false);
     btnLay->addWidget(m_discard);
     lay->addWidget(general);
-    lay->addWidget(search);
-    lay->addWidget(index);
-    lay->addWidget(appDirs);
+    lay->addWidget(panelGroup);
     lay->addWidget(downloads);
     lay->addWidget(shell);
     lay->addWidget(data);
-    for (auto* form : {generalLay, searchLayout, indexLay, appLay, downloadsLayout,
+    for (auto* form : {generalLay, panelLayout, searchLayout, filterLayout, indexLay, appLay, downloadsLayout,
                       shellLay, dataLay}) {
         form->setRowWrapPolicy(QFormLayout::WrapLongRows);
         form->setVerticalSpacing(9);
@@ -1291,28 +1335,37 @@ ConfigPage::ConfigPage(QWidget* parent)
     refreshPluginOptions();
     load();
 
-    const auto bindCheck = [this](QCheckBox* box, const char* key, bool fallback) {
-        connect(box, &QCheckBox::clicked, this, [this, box, key, fallback](bool checked) {
+    const auto bindCheck = [this](QCheckBox* box, const char* key, bool fallback, bool refreshSearch = false) {
+        connect(box, &QCheckBox::clicked, this, [this, box, key, fallback, refreshSearch](bool checked) {
             if (!saveIni({{QLatin1String(key), checked}})) {
                 const QSignalBlocker blocker(box);
                 box->setChecked(QSettings(Utils::dataDir() + "/config.ini", QSettings::IniFormat)
                                     .value(QLatin1String(key), fallback).toBool());
-            }
+            } else if (refreshSearch) emit searchPreferencesChanged();
         });
     };
     bindCheck(m_favorites, "ui/favoritesOnEmpty", true);
     bindCheck(m_autoUpdate, "store/autoUpdate", false);
     bindCheck(m_archiveProgress, "ui/archiveProgress", false);
-    connect(m_engine, &QComboBox::activated, this, [this] {
-        const auto saved = QSettings(Utils::dataDir() + "/config.ini", QSettings::IniFormat)
-                               .value(QStringLiteral("web/engine"), QStringLiteral("baidu"));
-        if (m_engine->currentIndex() == qMax(0, m_engine->findData(saved)))
-            return;
-        if (saveIni({{QStringLiteral("web/engine"), m_engine->currentData()}}))
-            return;
-        const QSignalBlocker blocker(m_engine);
-        m_engine->setCurrentIndex(qMax(0, m_engine->findData(saved)));
-    });
+    bindCheck(m_showTypeFilter, "search/showTypeFilter", true, true);
+    const auto bindSearchCombo = [this](QComboBox* combo, const QString& key) {
+        connect(combo, &QComboBox::activated, this, [this, combo, key] {
+            const auto saved = QSettings(Utils::dataDir() + "/config.ini", QSettings::IniFormat)
+                                   .value(key, combo->itemData(0));
+            if (combo->currentIndex() == qMax(0, combo->findData(saved)))
+                return;
+            if (saveIni({{key, combo->currentData()}})) {
+                emit searchPreferencesChanged();
+            } else {
+                const QSignalBlocker blocker(combo);
+                combo->setCurrentIndex(qMax(0, combo->findData(saved)));
+            }
+        });
+    };
+    bindSearchCombo(m_engine, QStringLiteral("web/engine"));
+    bindSearchCombo(m_filePreview, QStringLiteral("search/filePreview"));
+    bindSearchCombo(m_webFallback, QStringLiteral("search/webFallback"));
+    bindSearchCombo(m_defaultFileType, QStringLiteral("search/defaultFileType"));
     connect(m_pageStart, &QComboBox::activated, this, [this] {
         auto config = PinnedApps::config();
         const bool selected = m_pageStart->currentData().toBool();
@@ -1444,9 +1497,14 @@ void ConfigPage::load()
     m_proxy->setText(cfg.value("net/proxy").toString());
     m_storeMirrors->setText(cfg.value("store/mirrors").toString());
     m_autoUpdate->setChecked(cfg.value("store/autoUpdate", false).toBool());
-    const QString engine = cfg.value("web/engine", "baidu").toString();
-    const int idx = m_engine->findData(engine);
-    m_engine->setCurrentIndex(idx < 0 ? 0 : idx);
+    const auto loadSearchCombo = [&cfg](QComboBox* combo, const QString& key) {
+        combo->setCurrentIndex(qMax(0, combo->findData(cfg.value(key, combo->itemData(0)))));
+    };
+    loadSearchCombo(m_engine, QStringLiteral("web/engine"));
+    loadSearchCombo(m_filePreview, QStringLiteral("search/filePreview"));
+    loadSearchCombo(m_webFallback, QStringLiteral("search/webFallback"));
+    loadSearchCombo(m_defaultFileType, QStringLiteral("search/defaultFileType"));
+    m_showTypeFilter->setChecked(cfg.value("search/showTypeFilter", true).toBool());
     m_favorites->setChecked(cfg.value("ui/favoritesOnEmpty", true).toBool());
     m_gridColumns->setValue(hotaruCfg.gridColumns);
     m_gridRows->setValue(hotaruCfg.gridRows);

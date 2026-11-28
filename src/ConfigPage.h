@@ -31,6 +31,7 @@ signals:
     // 保存后通知：快捷键变更 / 索引设置变化需要重扫
     void hotkeyChanged(const QString& sequence);
     void rescanRequested();
+    void searchPreferencesChanged();
     void hotkeyCaptureActive(bool active);
 
 private slots:
@@ -88,6 +89,10 @@ private:
     SettingsControlStyle* m_controlStyle = nullptr;
     QLineEdit* m_storeMirrors = nullptr;   // 拉插件时先试的这些前缀，留空=内置那两条   // 插件商店那份 index.json 的地址，留空=内置那条
     QComboBox* m_engine = nullptr;
+    QComboBox* m_filePreview = nullptr;
+    QComboBox* m_webFallback = nullptr;
+    QComboBox* m_defaultFileType = nullptr;
+    QCheckBox* m_showTypeFilter = nullptr;
     QCheckBox* m_deep = nullptr;
     QLabel* m_indexStatus = nullptr;
     QPlainTextEdit* m_fileRoots = nullptr;

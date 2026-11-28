@@ -22,6 +22,7 @@
 #include <QTabBar>
 #include <QToolButton>
 #include <QMessageBox>
+#include <QMenu>
 #include <QTimer>
 #include <QPointer>
 #include <QFileInfo>
@@ -331,7 +332,87 @@ int runHotaruSearchSelftest()
         check("Esc 恢复查询与更多入口的选择", input->text() == QStringLiteral("paging")
               && countFiles() == 8 && moreRow() >= 0 && list->currentRow() == moreRow());
     }
+    const auto hasResult = [&window](const QString& text) {
+        for (int i = 0; i < window.resultCount(); ++i)
+            if (window.resultAt(i).target == text || window.resultAt(i).extra == text)
+                return true;
+        return false;
+    };
+    QSettings searchConfig(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
+    searchConfig.setValue("search/filePreview", 12);
+    query(QStringLiteral("paging "));
+    check("文件预览支持十二条", countFiles() == 12 && moreRow() >= 0);
+    searchConfig.setValue("search/filePreview", 20);
+    searchConfig.setValue("search/webFallback", "empty");
+    query(QStringLiteral("paging"));
+    check("文件预览支持二十条，存在文件时隐藏网页兜底",
+          countFiles() == 20 && !hasResult("search-engine"));
+    query(QStringLiteral("hotaru-unmatched-fixture-word"));
+    check("文件异步查询为空才显示网页兜底", hasResult("search-engine"));
+    query(QStringLiteral("calc"));
+    check("快捷搜索及应用已有匹配时不显示网页兜底", !hasResult("search-engine"));
+    query(QStringLiteral("calc paging | 图片"));
+    check("带竖线的自定义关键字保留直达", !hasResult("file-results:back"));
+    searchConfig.setValue("search/webFallback", "off");
+    query(QStringLiteral("hotaru-unmatched-fixture-word"));
+    check("关闭时无匹配也不显示网页兜底", !hasResult("search-engine"));
+    searchConfig.setValue("search/showTypeFilter", false);
+    query(QStringLiteral("paging | wj"));
+    auto* filterButton = window.findChild<QToolButton*>(QStringLiteral("launcherFileFilter"));
+    check("隐藏筛选按钮时仍支持明确类型语法与分页",
+          filterButton && filterButton->isHidden() && hasResult("file-results:back")
+          && countFiles() == 40 && moreRow() >= 0);
+    if (list && moreRow() >= 0) {
+        list->setCurrentRow(moreRow());
+        press(Qt::Key_Return);
+        check("继续加载保持文件类型", countFiles() == 48);
+        press(Qt::Key_Escape);
+        check("清除明确类型可恢复综合查询", input->text() == QStringLiteral("paging") && countFiles() == 20);
+    }
+    searchConfig.setValue("search/defaultFileType", "dir");
+    if (list && moreRow() >= 0) {
+        list->setCurrentRow(moreRow());
+        press(Qt::Key_Return);
+        check("查看更多应用默认类型", countFiles() == 0 && hasResult("file-results:back"));
+        press(Qt::Key_Escape);
+    }
+    input->setText(QStringLiteral("paging type:file"));
+    window.flushSearch();
+    input->setText(QStringLiteral("paging type:dir"));
+    window.flushSearch();
+    for (int i = 0; i < 3; ++i) {
+        QThreadPool::globalInstance()->waitForDone();
+        QCoreApplication::processEvents();
+    }
+    check("快速切换类型时旧分页结果不进入当前列表", countFiles() == 0 && hasResult("file-results:back"));
+    for (const auto& key : {"search/filePreview", "search/webFallback", "search/showTypeFilter", "search/defaultFileType"})
+        searchConfig.remove(key);
+    query(QStringLiteral("paging "));
     if (QGuiApplication::platformName() == QLatin1String("offscreen")) {
+        window.show();
+        query(QStringLiteral("paging"));
+        bool selectedType = false;
+        if (filterButton) {
+            QTimer::singleShot(0, &window, [&] {
+                auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if (!menu) return;
+                for (auto* action : menu->actions()) {
+                    if (action->text() != QStringLiteral("文件夹")) continue;
+                    menu->setActiveAction(action);
+                    QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+                    QCoreApplication::sendEvent(menu, &enter);
+                    selectedType = true;
+                    break;
+                }
+                menu->close();
+            });
+            filterButton->click();
+            QThreadPool::globalInstance()->waitForDone();
+            QCoreApplication::processEvents();
+        }
+        check("按键可在筛选菜单选择类型", selectedType && countFiles() == 0
+              && hasResult("file-results:back") && filterButton->text() == QStringLiteral("文件夹"));
+        press(Qt::Key_Escape);
         window.show();
         query(QStringLiteral("name:exact-eight-paging-00.txt"));
         const bool before = countFiles() == 1;

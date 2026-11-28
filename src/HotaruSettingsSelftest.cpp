@@ -475,15 +475,21 @@ int runSurfaceAudit(const QStringList& args)
         check(QStringLiteral("数据操作按钮保留间距"), openData && clearIndex
             && clearIndex->x() - openData->geometry().right() >= 8);
         auto* tabs = window.findChild<QTabWidget*>(QStringLiteral("cfgTabs"));
+        window.openAt(2, 2);
         auto* scroll = tabs ? qobject_cast<QScrollArea*>(tabs->currentWidget()) : nullptr;
-        if (scroll && roots && clearIndex) {
+        if (scroll && roots) {
+            check(QStringLiteral("搜索偏好截图"), shot(&window, QStringLiteral("search")));
+            captureCombo(&window, "settingsSearchEngine");
             scroll->ensureWidgetVisible(roots, 16, 48);
-            check(QStringLiteral("应用搜索额外项目截图"), shot(&window, QStringLiteral("general-app-roots")));
-            scroll->ensureWidgetVisible(clearIndex);
-            check(QStringLiteral("数据与兼容设置截图"), shot(&window, QStringLiteral("general-data")));
-            scroll->verticalScrollBar()->setValue(0);
+            check(QStringLiteral("应用搜索额外项目截图"), shot(&window, QStringLiteral("search-app-roots")));
         }
-        captureCombo(&window, "settingsSearchEngine");
+        window.openAt(2, 0);
+        auto* generalScroll = tabs ? qobject_cast<QScrollArea*>(tabs->currentWidget()) : nullptr;
+        if (generalScroll && clearIndex) {
+            generalScroll->ensureWidgetVisible(clearIndex);
+            check(QStringLiteral("数据与兼容设置截图"), shot(&window, QStringLiteral("general-data")));
+            generalScroll->verticalScrollBar()->setValue(0);
+        }
         captureModal(QStringLiteral("hotkeyCaptureDialog"), QStringLiteral("modal-hotkey"),
                      [&] { click("hotkeyCaptureButton"); });
         window.openAt(2, 1);
@@ -914,8 +920,8 @@ int runConfigChecks()
                     n << tabs->tabText(i);
             return n;
         }();
-        say("配置页正好两个 tab，顺序是 通用/外观",
-            tabNames.join(QStringLiteral(" / ")) == QStringLiteral("通用 / 外观"),
+        say("配置页的顺序是 通用/外观/搜索",
+            tabNames.join(QStringLiteral(" / ")) == QStringLiteral("通用 / 外观 / 搜索"),
             tabNames.isEmpty() ? QStringLiteral("没找到 cfgTabs 那颗 QTabWidget")
                                : tabNames.join(QStringLiteral(" / ")));
         QWidget* generalPage = tabs && tabs->count() > 0 ? tabs->widget(0) : nullptr;
@@ -944,7 +950,7 @@ int runConfigChecks()
         }
         const auto* pinnedSection = lookPage ? lookPage->findChild<QFrame*>(QStringLiteral("pinnedSection")) : nullptr;
         say("外观页独立排列「界面」「启动器布局」「固定软件」",
-            generalGroups == groups - 2 && lookGroups == 2 && pinnedSection && laidOut.contains(pinnedSection)
+            generalGroups == groups - 6 && lookGroups == 2 && pinnedSection && laidOut.contains(pinnedSection)
                 && lookTitles == QStringList({QStringLiteral("界面"), QStringLiteral("启动器布局")}),
             QStringLiteral("通用页 %1 颗 · 外观页 %2 颗（%3）· 整页共 %4 颗")
                 .arg(generalGroups).arg(lookGroups)
@@ -1328,6 +1334,10 @@ int runConfigChecks()
         auto* favorites = dialog.findChild<QCheckBox*>("showResidentGrid");
         auto* discard = dialog.findChild<QPushButton*>("discardSettings");
         auto* startPage = dialog.findChild<QComboBox*>("pageStart");
+        auto* filePreview = dialog.findChild<QComboBox*>("settingsFilePreview");
+        auto* webFallback = dialog.findChild<QComboBox*>("settingsWebFallback");
+        auto* defaultFileType = dialog.findChild<QComboBox*>("settingsDefaultFileType");
+        auto* showTypeFilter = dialog.findChild<QCheckBox*>("settingsShowTypeFilter");
         const bool ready = tabs && rows && columns && applyGrid && depth && applyIndex
             && proxyEdit && captures && recordings && applyPaths && openData && clearIndex
             && favorites && discard && startPage;
@@ -1354,6 +1364,32 @@ int runConfigChecks()
 
             int rescans = 0;
             QObject::connect(&dialog, &SettingsDialog::rescanRequested, &dialog, [&rescans] { ++rescans; });
+            int preferenceChanges = 0;
+            QObject::connect(&dialog, &SettingsDialog::searchPreferencesChanged, &dialog,
+                             [&preferenceChanges] { ++preferenceChanges; });
+            const auto select = [](QComboBox* combo, const QVariant& value) {
+                combo->setCurrentIndex(combo->findData(value));
+                QMetaObject::invokeMethod(combo, "activated", Q_ARG(int, combo->currentIndex()));
+            };
+            tabs->setCurrentIndex(2);
+            bool preferences = filePreview && webFallback && defaultFileType && showTypeFilter && fileRoots
+                && tabs->widget(2)->isAncestorOf(fileRoots);
+            if (preferences) {
+                preferences = filePreview->currentData().toInt() == 8 && showTypeFilter->isChecked();
+                select(filePreview, 20);
+                select(filePreview, 20);
+                select(webFallback, QStringLiteral("empty"));
+                select(defaultFileType, QStringLiteral("pic"));
+                showTypeFilter->click();
+                SettingsDialog reopened;
+                reopened.openAt(2, 2);
+                const auto* reopenedPreview = reopened.findChild<QComboBox*>("settingsFilePreview");
+                preferences = preferences && reopenedPreview && reopenedPreview->currentData().toInt() == 20
+                    && read("search/webFallback").toString() == QStringLiteral("empty")
+                    && read("search/defaultFileType").toString() == QStringLiteral("pic")
+                    && !read("search/showTypeFilter").toBool() && preferenceChanges == 4 && rescans == 0;
+            }
+            say("搜索偏好即时保存、重开保留且无需重扫", preferences, QString());
             const int oldDepth = read("apps/depth", 3).toInt();
             depth->setValue(oldDepth == 6 ? 5 : oldDepth + 1);
             tabs->setCurrentIndex(1);
@@ -1361,7 +1397,7 @@ int runConfigChecks()
             say("应用网格保留索引草稿，且没有重扫",
                 PinnedApps::config().gridRows == rows->value() && !applyGrid->isEnabled()
                     && read("apps/depth", 3).toInt() == oldDepth && rescans == 0, QString());
-            tabs->setCurrentIndex(0);
+            tabs->setCurrentIndex(2);
             applyIndex->click();
             applyIndex->click();
             say("应用索引只重扫一次", read("apps/depth").toInt() == depth->value() && rescans == 1, QString());

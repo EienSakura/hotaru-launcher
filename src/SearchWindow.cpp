@@ -8,6 +8,7 @@
 #include "ClipboardStore.h"
 #include "FileTools.h"
 #include "FileIndexer.h"
+#include "FileFilters.h"
 #include "SettingsDialog.h"
 #include "LauncherTheme.h"
 #include "SysTools.h"
@@ -32,6 +33,7 @@
 
 #include <QtConcurrent/QtConcurrentRun>
 #include <QApplication>
+#include <QActionGroup>
 #include <QEventLoop>
 #include <QClipboard>
 #include <QComboBox>
@@ -432,7 +434,7 @@ SearchWindow::SearchWindow(QWidget* parent)
             return;
         setStatus(QStringLiteral("%1 · 应用 %2 · 索引条目 %3")
                       .arg(FileIndexer::instance().indexStatus()).arg(m_apps.size()).arg(total));
-        if (!m_fileQuery.isEmpty() && halfWidth(m_input->text()).trimmed() == m_fileQuery) {
+        if ((!m_fileQuery.isEmpty() || m_fileLimit) && halfWidth(m_input->text()).trimmed() == m_fileQuery) {
             if (m_fileLimit)
                 m_fileLimit = kFilePageSize;
             ++m_searchSeq;
@@ -489,6 +491,18 @@ void SearchWindow::buildUi()
     m_clipHistoryBack->hide();
     connect(m_clipHistoryBack, &QToolButton::clicked, this, &SearchWindow::leaveClipboardHistory);
     inputLay->addWidget(m_input, 1);
+    m_fileFilter = new QToolButton(inputRow);
+    m_fileFilter->setObjectName(QStringLiteral("launcherFileFilter"));
+    m_fileFilter->setText(QStringLiteral("筛选"));
+    m_fileFilter->setAccessibleName(QStringLiteral("筛选文件类型"));
+    m_fileFilter->setToolTip(QStringLiteral("筛选文件类型"));
+    m_fileFilter->setFocusPolicy(Qt::StrongFocus);
+    m_fileFilter->setCursor(Qt::PointingHandCursor);
+    Theme::bindLauncher(m_fileFilter,
+        "QToolButton{background:@card;border:1px solid transparent;border-radius:8px;color:@editText;padding:5px 10px;}"
+        "QToolButton:hover{background:@rowSel;}QToolButton:focus{border-color:@accent;}");
+    inputLay->addWidget(m_fileFilter);
+    connect(m_fileFilter, &QToolButton::clicked, this, &SearchWindow::showFileFilters);
     m_list = new QListWidget(this);
     m_list->setObjectName(QStringLiteral("list"));
     auto* results = new ResultDelegate(this, m_list);
@@ -711,6 +725,10 @@ void SearchWindow::openSettings()
         auto* dlg=new SettingsDialog(nullptr);m_settingsDlg=dlg;
         dlg->setAttribute(Qt::WA_DeleteOnClose);
         connect(dlg,&SettingsDialog::rescanRequested,this,&SearchWindow::rescan);
+        connect(dlg, &SettingsDialog::searchPreferencesChanged, this, [this] {
+            if (m_fileLimit) m_fileLimit = kFilePageSize;
+            runSearch();
+        });
         connect(dlg, &SettingsDialog::hotkeyChanged, this, [this, dlg](const QString& sequence) {
             setProperty(kSettingsHotkeyApplied, false);
             emit hotkeyChanged(sequence);
@@ -867,6 +885,8 @@ void SearchWindow::showLauncher(const char* why)
     move(g.center().x() - width() / 2, g.top() + int(g.height() * 0.20));
     m_clipHistoryAlias.clear();
     m_fileLimit = 0;
+    m_fileViewRequested = false;
+    m_selectedFileType.clear();
     m_returnToMore = false;
     m_input->setPlaceholderText(QStringLiteral("搜索固定软件、应用、文件或网址"));
     m_input->clear(); // 再次呼出不保留上一次的搜索
@@ -1460,7 +1480,8 @@ bool SearchWindow::nativeEvent(const QByteArray& eventType, void* message, qintp
                 return widget && widget->isVisible() && QRect(widget->mapTo(this,QPoint()),widget->size()).contains(pos);
             };
             // 底栏贴边后，交互控件仍优先于窗口边缘缩放区域。
-            if (interactive(m_settingsBtn) || interactive(m_pageBar) || interactive(m_input)) {*result=HTCLIENT;return true;}
+            if (interactive(m_settingsBtn) || interactive(m_pageBar) || interactive(m_input)
+                || interactive(m_fileFilter) || interactive(m_clipHistoryBack)) {*result=HTCLIENT;return true;}
             constexpr int edge = 8;
             const bool left = pos.x() <= edge;
             const bool right = pos.x() >= width() - edge;
@@ -1778,16 +1799,16 @@ void SearchWindow::runSearch()
     const QString q = halfWidth(m_input->text()).trimmed();
     const QString low = q.toLower();
 
-    if (m_fileLimit) {
-        m_homeScroll->hide();
-        m_pageBar->hide();
-        rebuildList();
-        if (!q.isEmpty())
-            startFileSearch(q);
-        else
-            updateFileResults({}, false, 0);
-        return;
-    }
+    const QSettings cfg(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
+    m_filePreview = cfg.value("search/filePreview", 8).toInt();
+    if (m_filePreview != 12 && m_filePreview != 20) m_filePreview = 8;
+    m_webFallbackMode = cfg.value("search/webFallback", "always").toString();
+    m_fileTypeLabel.clear();
+    m_fileFilter->setText(QStringLiteral("筛选"));
+    m_fileFilter->setVisible(cfg.value("search/showTypeFilter", true).toBool());
+    m_defaultFileType.clear();
+    m_interpretFileFilters = true;
+    const int previousFileLimit = std::exchange(m_fileLimit, 0);
 
     const auto clipAlias = HotaruNativeHost::clipboardSearchAlias();
     if (!m_clipHistoryAlias.isEmpty() && m_clipHistoryAlias != clipAlias) {
@@ -1803,9 +1824,9 @@ void SearchWindow::runSearch()
         return;
     }
     const auto launcher = PinnedApps::config();
-    if (q.isEmpty()) {
+    if (q.isEmpty() && !m_fileViewRequested) {
+        m_fileLimit = 0;
         // 每次刷新读取设置，避免呼出、清空搜索或关闭设置后又强制显示网格。
-        const QSettings cfg(Utils::dataDir() + "/config.ini", QSettings::IniFormat);
         const bool showGrid = cfg.value("ui/favoritesOnEmpty", true).toBool();
         if (showGrid) rebuildHome();
         else { m_grid->cancelDrag(); closeGroup(); }
@@ -1929,6 +1950,27 @@ void SearchWindow::runSearch()
     for (const WebEntry& w : webs)
         if (w.keys.contains(webTok) || w.name.compare(webTok, Qt::CaseInsensitive) == 0)
             webKeywordWins = true;
+
+    m_interpretFileFilters = !webKeywordWins && !WebShortcuts::looksLikeUrl(q);
+    const auto types = m_interpretFileFilters ? FileIndexer::typeExpression(q).types : QStringList{};
+    if (m_fileViewRequested || !types.isEmpty()) {
+        m_fileLimit = previousFileLimit ? previousFileLimit : kFilePageSize;
+        m_defaultFileType = m_selectedFileType.isEmpty()
+            ? cfg.value("search/defaultFileType", "all").toString() : m_selectedFileType;
+        if (!FileFilters::find(m_defaultFileType)) m_defaultFileType = QStringLiteral("all");
+        QStringList labels;
+        for (const auto& id : types.isEmpty() ? QStringList{m_defaultFileType} : types)
+            labels << FileFilters::find(id)->label;
+        labels.removeDuplicates();
+        m_fileTypeLabel = labels.join(QStringLiteral(" · "));
+        m_fileFilter->setText(m_fileTypeLabel);
+        rebuildList();
+        startFileSearch(q);
+        return;
+    }
+    m_fileLimit = 0;
+    m_fileViewRequested = false;
+    m_selectedFileType.clear();
 
     QVector<int> toolLoose;
     QVector<int> toolExact;   // 工具直达命中的那几条。**只算不发** —— 谁排第一由下面那段决定
@@ -2154,17 +2196,8 @@ void SearchWindow::runSearch()
             addToolRow(i);
     }
 
-    // 网络搜索兜底（始终提供）
-    if (low.size() >= 2) {
-        SearchResult r;
-        r.kind = SearchResult::Web;
-        r.extra = QStringLiteral("search-engine");
-        r.title = QString("用搜索引擎搜索 “%1”").arg(q);
-        r.subtitle = WebShortcuts::engineSearchUrl(q);
-        r.target = WebShortcuts::engineSearchUrl(q);
-        r.icon = letterIcon("搜", QColor(136, 87, 229));
-        addItem(r);
-    }
+    if (low.size() >= 2 && m_webFallbackMode == QLatin1String("always"))
+        addWebFallback(q);
 
     // 文件搜索（≥2 个字符才搜，避免太泛）：丢到线程池，结果稍后插回列表
     if (low.size() >= 2)
@@ -2180,6 +2213,52 @@ void SearchWindow::runSearch()
     rebuildList();
 }
 
+void SearchWindow::addWebFallback(const QString& query)
+{
+    SearchResult row;
+    row.kind = SearchResult::Web;
+    row.extra = QStringLiteral("search-engine");
+    row.title = QStringLiteral("用搜索引擎搜索 “%1”").arg(query);
+    row.target = WebShortcuts::engineSearchUrl(query);
+    row.subtitle = row.target;
+    row.icon = letterIcon("搜", QColor(136, 87, 229));
+    addItem(row);
+}
+
+void SearchWindow::showFileFilters()
+{
+    QMenu menu(m_fileFilter);
+    Theme::bindLauncherMenu(&menu);
+    auto* choices = new QActionGroup(&menu);
+    const auto q = halfWidth(m_input->text()).trimmed();
+    const auto types = m_interpretFileFilters ? FileIndexer::typeExpression(q).types : QStringList{};
+    const auto current = types.size() == 1 ? types.first() : types.isEmpty() ? m_defaultFileType : QString();
+    for (const auto& option : FileFilters::options()) {
+        auto* action = menu.addAction(option.label);
+        choices->addAction(action);
+        action->setCheckable(true);
+        action->setChecked(m_fileLimit && option.id == current);
+        connect(action, &QAction::triggered, this, [this, id = option.id] {
+            if (m_interpretFileFilters) {
+                const auto expression = FileIndexer::typeExpression(halfWidth(m_input->text()).trimmed());
+                if (!expression.types.isEmpty()) m_input->setText(expression.remainder);
+            }
+            m_selectedFileType = id;
+            m_fileViewRequested = true;
+            m_fileLimit = kFilePageSize;
+            runSearch();
+            m_input->setFocus();
+        });
+    }
+    if (m_fileLimit) {
+        menu.addSeparator();
+        menu.addAction(QStringLiteral("清除筛选并返回综合搜索"), this, &SearchWindow::leaveFileResults);
+    }
+    m_menu = &menu;
+    menu.exec(m_fileFilter->mapToGlobal(QPoint(0, m_fileFilter->height())));
+    m_menu = nullptr;
+}
+
 // 深索引有数百万条，一次扫描上百毫秒：放到线程池里跑，输入不卡；
 // 同一时刻只允许一个在跑，跑完若期间又换了查询就用最新输入重来一次
 void SearchWindow::startFileSearch(const QString& q)
@@ -2193,6 +2272,9 @@ void SearchWindow::startFileSearch(const QString& q)
     m_fileSearchBusy = true;
     const quint64 seq = m_searchSeq;
     const int limit = m_fileLimit;
+    const int preview = m_filePreview;
+    const QString defaultType = m_defaultFileType;
+    const bool interpretFilters = m_interpretFileFilters;
     const int previouslyShown = limit ? std::count_if(m_results.cbegin(), m_results.cend(),
         [](const SearchResult& row) { return row.kind == SearchResult::File; }) : 0;
     auto* watcher = new QFutureWatcher<FileIndexer::SearchPage>(this);
@@ -2203,13 +2285,15 @@ void SearchWindow::startFileSearch(const QString& q)
                 m_fileSearchBusy = false;
                 const QString current = halfWidth(m_input->text()).trimmed();
                 const auto pending = std::exchange(m_pendingFileQuery, QString());
-                if (!pending.isEmpty() && m_pendingFileSeq == m_searchSeq && current == pending)
+                const auto pendingSeq = std::exchange(m_pendingFileSeq, quint64(0));
+                if (pendingSeq == m_searchSeq && current == pending)
                     startFileSearch(pending);
                 if (seq == m_searchSeq && current == q)
                     updateFileResults(page.entries, page.hasMore, previouslyShown);
             });
-    watcher->setFuture(QtConcurrent::run([q, limit] {
-        return FileIndexer::instance().searchPage(q, limit ? limit : 8, limit ? 0 : 2);
+    watcher->setFuture(QtConcurrent::run([q, limit, preview, defaultType, interpretFilters] {
+        return FileIndexer::instance().searchPage(q, limit ? limit : preview, limit ? 0 : 2,
+                                                   defaultType, interpretFilters);
     }));
 }
 
@@ -2217,9 +2301,11 @@ void SearchWindow::updateFileResults(const QVector<FileEntry>& files, bool hasMo
 {
     const int oldRow = m_list->currentRow();
     const SearchResult selected = m_results.value(oldRow);
-    m_results.erase(std::remove_if(m_results.begin(), m_results.end(), [](const SearchResult& row) {
+    const bool conditionalWeb = m_webFallbackMode == QLatin1String("empty");
+    m_results.erase(std::remove_if(m_results.begin(), m_results.end(), [conditionalWeb](const SearchResult& row) {
         return row.kind == SearchResult::File || row.extra == QLatin1String("file-section")
             || row.target.startsWith(QLatin1String("file-results:"))
+            || (conditionalWeb && row.extra == QLatin1String("search-engine"))
             || (row.kind == SearchResult::Info && row.title == QStringLiteral("无匹配结果"));
     }), m_results.end());
     const auto where = std::find_if(m_results.cbegin(), m_results.cend(), [](const SearchResult& row) {
@@ -2234,7 +2320,7 @@ void SearchWindow::updateFileResults(const QVector<FileEntry>& files, bool hasMo
         m_results.insert(pos++, row);
     };
     if (m_fileLimit)
-        action(QStringLiteral("返回综合搜索"), QStringLiteral("file-results:back"));
+        action(QStringLiteral("返回综合搜索 · %1").arg(m_fileTypeLabel), QStringLiteral("file-results:back"));
     if (!files.isEmpty()) {
         SearchResult head;
         head.actionable = false;
@@ -2263,6 +2349,17 @@ void SearchWindow::updateFileResults(const QVector<FileEntry>& files, bool hasMo
     if (hasMore)
         action(m_fileLimit ? QStringLiteral("继续加载文件") : QStringLiteral("查看更多文件"),
                QStringLiteral("file-results:more"));
+    if (conditionalWeb && !m_fileLimit && files.isEmpty()
+        && std::none_of(m_results.cbegin(), m_results.cend(), [](const SearchResult& row) {
+            return row.actionable && !row.isSection;
+        }))
+        addWebFallback(m_fileQuery);
+    if (m_results.isEmpty()) {
+        SearchResult empty;
+        empty.title = QStringLiteral("无匹配结果");
+        empty.actionable = false;
+        addItem(empty);
+    }
     rebuildList();
     if (m_fileLimit && selected.target == QLatin1String("file-results:more")
         && previouslyShown < files.size()) {
@@ -2286,7 +2383,13 @@ void SearchWindow::updateFileResults(const QVector<FileEntry>& files, bool hasMo
 
 void SearchWindow::leaveFileResults()
 {
+    if (m_interpretFileFilters) {
+        const auto expression = FileIndexer::typeExpression(halfWidth(m_input->text()).trimmed());
+        if (!expression.types.isEmpty()) m_input->setText(expression.remainder);
+    }
     m_fileLimit = 0;
+    m_fileViewRequested = false;
+    m_selectedFileType.clear();
     m_returnToMore = true;
     runSearch();
     m_input->setFocus();
@@ -2572,6 +2675,7 @@ void SearchWindow::activateRow(int row)
                 startFileSearch(halfWidth(m_input->text()).trimmed());
             } else {
                 m_fileLimit = kFilePageSize;
+                m_fileViewRequested = true;
                 runSearch();
             }
         } else if (r.target == QLatin1String("file-results:back")) {

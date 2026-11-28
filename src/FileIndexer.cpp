@@ -1,4 +1,6 @@
 #include "FileIndexer.h"
+#include "FileFilters.h"
+#include "WebShortcuts.h"
 #include "platform/Paths.h"
 #include "UsnIndex.h"
 #include "Utils.h"
@@ -35,32 +37,93 @@ constexpr int kFileMatchLevels = 6;
 constexpr int kFileKindLevels = 3;
 constexpr int kFileBucketCount = kFileMatchLevels * kFileKindLevels;
 
+struct QueryToken {
+    QString value;
+    qsizetype begin;
+    qsizetype end;
+    bool quoted;
+};
+
+QVector<QueryToken> queryTokens(const QString& input)
+{
+    QVector<QueryToken> tokens;
+    QString value;
+    bool inQuote = false;
+    bool quoted = false;
+    qsizetype begin = 0;
+    for (qsizetype i = 0; i <= input.size(); ++i) {
+        if (i == input.size() || (!inQuote && input[i].isSpace())) {
+            if (i > begin)
+                tokens.append({value, begin, i, quoted});
+            value.clear();
+            quoted = false;
+            begin = i + 1;
+        } else if (input[i] == QLatin1Char('"')) {
+            inQuote = !inQuote;
+            quoted = true;
+        } else {
+            value += input[i];
+        }
+    }
+    return tokens;
+}
+
+QStringList extensionsOf(QString value, QChar separator)
+{
+    auto parts = value.toCaseFolded().split(separator);
+    for (auto& part : parts)
+        if (part.startsWith('.'))
+            part.remove(0, 1);
+    return parts.contains(QString()) ? QStringList{} : parts;
+}
+
+bool knownExtension(const QString& ext)
+{
+    for (const auto& option : FileFilters::options())
+        if (option.extensions.contains(ext))
+            return true;
+    static const QStringList common = {"pdf", "txt", "md", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+        "csv", "rtf", "odt", "ods", "odp", "json", "xml", "html", "log", "lnk", "iso"};
+    return common.contains(ext);
+}
+
+bool hasExtension(QStringView name, const QString& extension)
+{
+    const qsizetype dot = name.size() - extension.size() - 1;
+    return dot > 0 && name[dot] == QLatin1Char('.') && name.sliced(dot + 1) == extension;
+}
+
 struct FileQuery {
     QStringList words;
     QStringList paths;
     QStringList extensions;
+    QVector<const FileFilters::Option*> types;
     QString exact;
     QString literalName;
     QByteArray probe;
     bool probePath = false;
     bool valid = true;
 
-    explicit FileQuery(const QString& input)
+    explicit FileQuery(const QString& input, const QString& defaultType, bool interpretFilters)
     {
-        QString token;
-        bool quoted = false;
-        for (const QChar ch : input) {
-            if (ch == '"') {
-                quoted = !quoted;
-            } else if (ch.isSpace() && !quoted) {
-                add(token);
-                token.clear();
-            } else {
-                token += ch;
+        const auto expression = interpretFilters ? FileIndexer::typeExpression(input)
+                                                  : FileIndexer::TypeExpression{input, {}};
+        for (const auto& id : expression.types)
+            types << FileFilters::find(id);
+        if (types.isEmpty())
+            if (const auto* option = FileFilters::find(defaultType))
+                types << option;
+        auto tokens = queryTokens(expression.remainder);
+        if (interpretFilters && !tokens.isEmpty() && !tokens.last().quoted && tokens.last().value.contains('|')) {
+            const auto suffixes = extensionsOf(tokens.last().value, '|');
+            if (suffixes.size() > 1 && std::all_of(suffixes.cbegin(), suffixes.cend(), knownExtension)) {
+                extensions << suffixes;
+                tokens.removeLast();
             }
         }
-        add(token);
-        valid &= !words.isEmpty() || !paths.isEmpty() || !extensions.isEmpty() || !exact.isEmpty();
+        for (const auto& token : tokens)
+            add(token.value);
+        valid &= !words.isEmpty() || !paths.isEmpty() || !extensions.isEmpty() || !exact.isEmpty() || !types.isEmpty();
         literalName = words.join(' ');
         QString candidate = exact;
         for (const auto& word : words)
@@ -81,11 +144,9 @@ struct FileQuery {
             return;
         QString term = token.toCaseFolded();
         if (term.startsWith("ext:")) {
-            term.remove(0, 4);
-            if (term.startsWith('.'))
-                term.remove(0, 1);
-            valid &= !term.isEmpty();
-            extensions << term;
+            const auto suffixes = extensionsOf(term.mid(4), ';');
+            valid &= !suffixes.isEmpty();
+            extensions << suffixes;
         } else if (term.startsWith("name:")) {
             term.remove(0, 5);
             valid &= !term.isEmpty() && (exact.isEmpty() || exact == term);
@@ -133,8 +194,18 @@ int fileBucket(const QString& name, const QString& path, const FileQuery& query,
     const auto suffix = QStringView(folded).sliced(dot + 1);
     if (!query.extensions.isEmpty() && (dot <= 0 || isDir
         || std::none_of(query.extensions.cbegin(), query.extensions.cend(),
-            [&](const QString& ext) { return suffix == ext; })))
+            [&](const QString& ext) { return hasExtension(folded, ext); })))
         return -1;
+    for (const auto* type : query.types) {
+        if (type->id == QLatin1String("all"))
+            continue;
+        if (type->id == QLatin1String("dir") ? !isDir : isDir)
+            return -1;
+        if (!type->extensions.isEmpty() &&
+            std::none_of(type->extensions.cbegin(), type->extensions.cend(),
+                [&](const QString& extension) { return hasExtension(folded, extension); }))
+            return -1;
+    }
 
     int level = 0;
     if (query.exact.isEmpty() && !query.words.isEmpty() && folded != query.literalName) {
@@ -1288,8 +1359,40 @@ QVector<FileEntry> FileIndexer::search(const QString& query, int limit, int rese
 
 FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit, int reserveFolders) const
 {
+    return searchPage(query, limit, reserveFolders, {});
+}
+
+FileIndexer::TypeExpression FileIndexer::typeExpression(const QString& query)
+{
+    TypeExpression result{query, {}};
+    if (WebShortcuts::looksLikeUrl(query))
+        return result;
+    auto tokens = queryTokens(query);
+    if (tokens.size() >= 2 && !tokens.last().quoted && !tokens[tokens.size() - 2].quoted
+        && tokens[tokens.size() - 2].value == QLatin1String("|")) {
+        if (const auto* type = FileFilters::find(tokens.last().value)) {
+            result.types << type->id;
+            result.remainder.truncate(tokens[tokens.size() - 2].begin);
+            tokens.resize(tokens.size() - 2);
+        }
+    }
+    for (auto it = tokens.crbegin(); it != tokens.crend(); ++it) {
+        if (QStringView(query).sliced(it->begin, it->end - it->begin).startsWith(u"type:", Qt::CaseInsensitive)) {
+            if (const auto* type = FileFilters::find(it->value.mid(5))) {
+                result.types.prepend(type->id);
+                result.remainder.remove(it->begin, it->end - it->begin);
+            }
+        }
+    }
+    result.remainder = result.remainder.trimmed();
+    return result;
+}
+
+FileIndexer::SearchPage FileIndexer::searchPage(const QString& query, int limit, int reserveFolders,
+                                                const QString& defaultType, bool interpretFilters) const
+{
     QVector<FileEntry> res, dirs;
-    const FileQuery q(query.trimmed());
+    const FileQuery q(query.trimmed(), defaultType, interpretFilters && !WebShortcuts::looksLikeUrl(query));
     if (!q.valid || limit <= 0)
         return {};
     const int cap = 2 * (limit + 1);
@@ -1477,6 +1580,29 @@ bool FileIndexer::searchSelftest()
         && words.size() == 2 && phrase.size() == 1 && phrase.first().name == QStringLiteral("项目周报-报告.pdf")
         && !exact.isEmpty() && exact.first().name == QStringLiteral("report.txt")
         && fixture.search(QStringLiteral("name:\"创作灵感🎵.wav\""), 8).size() == 1;
+    addFile(QStringLiteral("D:/旅行/旅行照片.PNG"));
+    addFile(QStringLiteral("D:/旅行/旅行照片.jpg"));
+    addFile(QStringLiteral("D:/旅行/旅行录像.MP4"));
+    addFile(QStringLiteral("D:/旅行/旅行备份.tar.GZ"));
+    addFile(QStringLiteral("D:/旅行/旅行快捷方式.lnk"));
+    fixture.m_entries.append({QStringLiteral("旅行目录.png"), QStringLiteral("D:/旅行/旅行目录.png"), true});
+    const auto images = fixture.search(QStringLiteral("旅行 | 图片"), 8);
+    const auto dir = fixture.search(QStringLiteral("旅行 type:wjj"), 8);
+    const auto explicitExt = fixture.search(QStringLiteral("旅行 ext:PNG;jpg;mp4"), 8);
+    const auto pipeExt = fixture.search(QStringLiteral("旅行 png|jpg|mp4"), 8);
+    ok = ok && images.size() == 2 && explicitExt.size() == 3 && pipeExt.size() == 3
+        && dir.size() == 1 && dir.first().isDir
+        && fixture.search(QStringLiteral("type:audio"), 8).size() == 1
+        && fixture.search(QStringLiteral("旅行 type:ysb ext:tar.gz"), 8).size() == 1
+        && fixture.search(QStringLiteral("旅行 path:D:/旅行 type:tp ext:jpg"), 8).size() == 1
+        && fixture.search(QStringLiteral("旅行 type:pic type:video"), 8).isEmpty()
+        && fixture.search(QStringLiteral("旅行 name:旅行快捷方式.lnk type:exe"), 8).isEmpty()
+        && fixture.search(QStringLiteral("旅行 name:旅行快捷方式.lnk type:file"), 8).size() == 1
+        && fixture.search(QStringLiteral("旅行 \"png|jpg|mp4\""), 8).isEmpty()
+        && fixture.search(QStringLiteral("旅行 png|unknown"), 8).isEmpty()
+        && typeExpression(QStringLiteral("https://example.invalid/?f=jpg|png")).types.isEmpty()
+        && typeExpression(QStringLiteral("\"type:pic\"")).types.isEmpty()
+        && typeExpression(QStringLiteral("旅行 type:tp | video")).remainder == QStringLiteral("旅行");
     // 测试借用内存，不交给 Windows 的映射释放接口。
     fixture.m_mapView = nullptr;
     fixture.m_base.clear();
