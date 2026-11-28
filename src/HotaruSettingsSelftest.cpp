@@ -52,6 +52,7 @@
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTemporaryFile>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -822,6 +823,51 @@ int runChromeAudit(bool windowsBackend)
     check("自绘关闭按钮关闭设置窗", close && !dialog.isVisible());
     std::printf("settings chrome: %d failures  (%s)\n", bad, shots.toUtf8().constData());
     return bad;
+}
+
+int runPluginCountAudit(const QStringList& nativePackages)
+{
+    if (QGuiApplication::platformName() != QLatin1String("offscreen") || nativePackages.isEmpty())
+        return 1;
+    QTemporaryDir compatibility;
+    if (!compatibility.isValid())
+        return 1;
+    PluginHost::setPluginDirectoryForSelftest(compatibility.path());
+    SettingsDialog window;
+    window.openAt(3);
+    window.show();
+    const auto* label = window.findChild<QLabel*>(QStringLiteral("aboutPluginCounts"));
+    int failures = 0;
+    const auto expect = [&](const char* title, int native, int thirdParty) {
+        const auto text = label ? label->text() : QString();
+        const auto wanted = QStringLiteral("总计 %1 个 · 原生插件 %2 个 · 第三方插件 %3 个")
+            .arg(native + thirdParty).arg(native).arg(thirdParty);
+        std::printf("%s %s · %s\n", text == wanted ? "PASS" : "FAIL", title, qPrintable(text));
+        failures += text != wanted;
+    };
+    expect("空插件目录", 0, 0);
+    QFile disabled(compatibility.filePath(QStringLiteral("ltool-count-fixture.dll.off")));
+    if (!disabled.open(QIODevice::WriteOnly) || disabled.write("fixture") != 7)
+        return 1;
+    disabled.close();
+    PluginHost::reload();
+    expect("第三方插件停用后仍计入安装数量", 0, 1);
+    QString error;
+    for (const auto& path : nativePackages) {
+        if (!HotaruNativeHost::importPackage(path, error)) {
+            std::printf("FAIL 原生插件夹具导入：%s\n", qPrintable(error));
+            return 1;
+        }
+    }
+    expect("当前页在原生插件清单更新后重新统计", int(nativePackages.size()), 1);
+    if (!disabled.remove())
+        return 1;
+    window.openAt(0);
+    window.openAt(3);
+    expect("返回关于页重新读取本地插件清单", int(nativePackages.size()), 0);
+    window.hide();
+    PluginHost::setPluginDirectoryForSelftest({});
+    return failures;
 }
 
 int runConfigChecks()
@@ -1690,6 +1736,9 @@ int runConfigChecks()
 
 int runHotaruSettingsSelftest(const QStringList& args)
 {
+    const int pluginCount = args.indexOf(QStringLiteral("--settings-plugin-count-audit"));
+    if (pluginCount >= 0)
+        return runPluginCountAudit(args.mid(pluginCount + 1));
     const int popup = args.indexOf(QStringLiteral("--launcher-popup-audit"));
     if (popup >= 0)
         return runLauncherPopupAudit(args.value(popup + 1));

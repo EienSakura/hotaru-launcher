@@ -3,7 +3,9 @@
 
 #include "DevEnv.h"
 #include "DownloadManager.h"
+#include "HotaruNativeHost.h"
 #include "PluginHost.h"
+#include "PluginStore.h"
 #include "Theme.h"
 #include "Utils.h"
 
@@ -154,17 +156,18 @@ AboutPage::AboutPage(QWidget* parent)
         label->setMinimumWidth(0);
         return label;
     };
-    int okPlugins = 0;
-    int badPlugins = 0;
-    for (const PluginHost::Meta& m : PluginHost::scan())
-        m.ok() ? ++okPlugins : ++badPlugins;
     form->addRow(QStringLiteral("Qt 运行时："), value(QLibraryInfo::version().toString()));
     form->addRow(QStringLiteral("程序目录："), value(QCoreApplication::applicationDirPath()));
     form->addRow(QStringLiteral("数据目录："), value(Utils::dataDir()));
-    form->addRow(QStringLiteral("工具插件："),
-                 value(QStringLiteral("%1 个通过加载检查 · %2 个未通过（不代表功能适配验证）")
-                          .arg(okPlugins).arg(badPlugins)));
-    form->addRow(QStringLiteral("插件目录："), value(PluginHost::pluginsDir()));
+    m_pluginCounts = value({});
+    m_pluginCounts->setObjectName(QStringLiteral("aboutPluginCounts"));
+    m_pluginCounts->setToolTip(QStringLiteral("与插件管理页一致，包含停用和等待重启的条目。"));
+    form->addRow(QStringLiteral("已安装插件："), m_pluginCounts);
+    form->addRow(QStringLiteral("第三方插件目录："), value(PluginHost::pluginsDir()));
+    const auto refreshCounts = [this] { refreshPluginCounts(); };
+    HotaruNativeHost::subscribeInventory(this, refreshCounts);
+    PluginHost::subscribeShortcutsChanged(this, refreshCounts);
+    refreshPluginCounts();
     form->addRow(QStringLiteral("运行日志："), value(Utils::dataDir() + "/log.txt"));
     detailsLayout->addLayout(form);
     lay->addWidget(details);
@@ -252,6 +255,22 @@ AboutPage::AboutPage(QWidget* parent)
     connect(m_install, &QPushButton::clicked, this, [this] { installAndRestart(false); });
     connect(&DownloadManager::instance(), &DownloadManager::changed,
             this, &AboutPage::updateDownloadProgress);
+}
+
+void AboutPage::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+    refreshPluginCounts();
+}
+
+void AboutPage::refreshPluginCounts()
+{
+    qsizetype nativeCount = 0;
+    for (const auto& plugin : HotaruNativeHost::plugins())
+        nativeCount += plugin.installed;
+    const auto thirdPartyCount = PluginStore::localRows().size();
+    m_pluginCounts->setText(QStringLiteral("总计 %1 个 · 原生插件 %2 个 · 第三方插件 %3 个")
+        .arg(nativeCount + thirdPartyCount).arg(nativeCount).arg(thirdPartyCount));
 }
 
 QString AboutPage::repositoryUrl()
