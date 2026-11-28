@@ -740,6 +740,17 @@ int runDiskTiming()
 int runHotaruStartupSelftest();
 int runHotaruSearchSelftest();
 
+static bool loadOffscreenPreviewFont()
+{
+    const int fontId = QFontDatabase::addApplicationFont(
+        QDir(qEnvironmentVariable("WINDIR")).filePath(QStringLiteral("Fonts/msyh.ttc")));
+    const QStringList families = QFontDatabase::applicationFontFamilies(fontId);
+    if (families.isEmpty())
+        return false;
+    QApplication::setFont(QFont(families.first(), 9));
+    return true;
+}
+
 int main(int argc, char* argv[])
 {
     // libarchive 在 UTF-8 和窄字符之间转文件名时用的是 C 运行时 locale，而 Qt 不会去设它：
@@ -753,6 +764,9 @@ int main(int argc, char* argv[])
     }
     if (command == "--hotarusearchtest") {
         QApplication cli(argc, argv);
+        if (QGuiApplication::platformName() == QLatin1String("offscreen")
+            && !qEnvironmentVariableIsEmpty("HOTARU_SEARCH_AUDIT_DIR") && !loadOffscreenPreviewFont())
+            return 2;
         QTemporaryDir fixture;
         if (!fixture.isValid())
             return 2;
@@ -969,15 +983,6 @@ int main(int argc, char* argv[])
         }
     }
 
-    const auto loadOffscreenPreviewFont = [] {
-        const int fontId = QFontDatabase::addApplicationFont(
-            QDir(qEnvironmentVariable("WINDIR")).filePath(QStringLiteral("Fonts/msyh.ttc")));
-        const QStringList families = QFontDatabase::applicationFontFamilies(fontId);
-        if (families.isEmpty())
-            return false;
-        QApplication::setFont(QFont(families.first(), 9));
-        return true;
-    };
     if (args.contains("--hotarutest") || args.contains("--hotarupreview")) {
         if (args.contains("--hotarupreview") && QGuiApplication::platformName() == QLatin1String("offscreen"))
             loadOffscreenPreviewFont();

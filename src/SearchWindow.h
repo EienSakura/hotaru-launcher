@@ -8,7 +8,7 @@
 #include <QHash>
 #include <QSet>
 
-#include "AppScanner.h"
+#include "SysTools.h"
 #include "PinnedApps.h"
 
 class QLineEdit;
@@ -205,7 +205,7 @@ private:
     quint64 m_pendingFileSeq = 0;
 
     QVector<SearchResult> m_results;
-    QVector<AppEntry> m_apps;
+    QVector<SysTools::Entry> m_apps;
     QHash<QString, int> m_usage;           // lnk 路径 -> 使用次数
     QAtomicInt m_scanning{0};
     QElapsedTimer m_showTime; // 用于忽略弹出瞬间的失焦，避免闪烁隐藏

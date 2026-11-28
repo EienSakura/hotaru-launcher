@@ -48,10 +48,10 @@ bool registeredApp(const QString& target, bool refresh = false)
     return paths.contains(target.toCaseFolded());
 }
 
-AppEntry systemEntry(const QString& path)
+SysTools::Entry systemEntry(const QString& path)
 {
     return path.startsWith(QLatin1String(systemPrefix))
-        ? SysTools::systemEntry(path.mid(sizeof("system:") - 1)) : AppEntry{};
+        ? SysTools::systemEntry(path.mid(sizeof("system:") - 1)) : SysTools::Entry{};
 }
 
 QString str(const QJsonObject& o, const char* key)

@@ -468,14 +468,15 @@ int runSurfaceAudit(const QStringList& args)
         auto* addDir = window.findChild<QPushButton*>(QStringLiteral("addAppDir"));
         auto* addExe = window.findChild<QPushButton*>(QStringLiteral("addAppExe"));
         auto* remove = window.findChild<QPushButton*>(QStringLiteral("removeAppRoot"));
-        check(QStringLiteral("项目列表与三个按钮保留间距"), roots && addDir && addExe && remove
-            && addDir->x() - roots->geometry().right() >= 12
-            && addExe->y() - addDir->geometry().bottom() >= 8
-            && remove->y() - addExe->geometry().bottom() >= 8);
         check(QStringLiteral("数据操作按钮保留间距"), openData && clearIndex
             && clearIndex->x() - openData->geometry().right() >= 8);
         auto* tabs = window.findChild<QTabWidget*>(QStringLiteral("cfgTabs"));
         window.openAt(2, 2);
+        QCoreApplication::processEvents();
+        check(QStringLiteral("项目列表与三个按钮保留间距"), roots && addDir && addExe && remove
+            && addDir->x() - roots->geometry().right() >= 12
+            && addExe->y() - addDir->geometry().bottom() >= 8
+            && remove->y() - addExe->geometry().bottom() >= 8);
         auto* scroll = tabs ? qobject_cast<QScrollArea*>(tabs->currentWidget()) : nullptr;
         if (scroll && roots) {
             check(QStringLiteral("搜索偏好截图"), shot(&window, QStringLiteral("search")));
@@ -661,6 +662,22 @@ int runChromeAudit(bool windowsBackend)
                 && hit(close->mapTo(&dialog, close->rect().center())) == HTCLIENT
                 && hit(QPoint(1, dialog.height() / 2)) == HTLEFT
                 && hit(QPoint(dialog.width() / 2, dialog.height() - 2)) == HTBOTTOM);
+        SearchWindow launcher;
+        launcher.setAttribute(Qt::WA_DontShowOnScreen);
+        launcher.show();
+        launcher.refreshLauncher();
+        const auto* fileFilter = launcher.findChild<QToolButton*>(QStringLiteral("launcherFileFilter"));
+        const HWND launcherHwnd = reinterpret_cast<HWND>(launcher.winId());
+        bool filterHit = false;
+        if (fileFilter && fileFilter->isVisible()) {
+            const auto center = fileFilter->mapTo(&launcher, fileFilter->rect().center());
+            const qreal scale = launcher.devicePixelRatioF();
+            POINT screen{qRound(center.x() * scale), qRound(center.y() * scale)};
+            ClientToScreen(launcherHwnd, &screen);
+            filterHit = SendMessageW(launcherHwnd, WM_NCHITTEST, 0, MAKELPARAM(screen.x, screen.y)) == HTCLIENT;
+        }
+        check("Windows 启动器句柄保持隐藏，文件筛选属于按钮点击区域",
+              !IsWindowVisible(launcherHwnd) && filterHit);
         RECT frame{};
         POINT client{0, 0};
         check("Windows 客户区从窗口外缘开始，系统标题栏没有占据额外高度",

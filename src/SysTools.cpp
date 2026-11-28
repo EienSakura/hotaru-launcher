@@ -20,9 +20,9 @@ namespace {
 //
 // ⚠️ 这份清单是 2026-10-12 重建的：原文件在事故里丢了，名字和条目按 Windows 上
 // 本来就有的那些面板重列了一遍，和你以前手调过的那份**不一定一模一样**，请过一眼删减。
-AppEntry tool(const QString& name, const QString& target, const QStringList& aliases = {})
+SysTools::Entry tool(const QString& name, const QString& target, const QStringList& aliases = {})
 {
-    AppEntry e;
+    SysTools::Entry e;
     e.name = name;
     e.target = target;
     const QString suffix = QFileInfo(target).suffix();
@@ -50,9 +50,9 @@ AppEntry tool(const QString& name, const QString& target, const QStringList& ali
 
 namespace SysTools {
 
-static QVector<AppEntry> catalog()
+static QVector<Entry> catalog()
 {
-    QVector<AppEntry> v;
+    QVector<Entry> v;
     // 设置页（ms-settings: 是 Windows 10/11 自带的设置应用）
     v << tool(QStringLiteral("设置"), QStringLiteral("ms-settings:"))
       << tool(QStringLiteral("系统信息"), QStringLiteral("ms-settings:about"))
@@ -123,24 +123,28 @@ static QVector<AppEntry> catalog()
     return v;
 }
 
-QVector<AppEntry> systemTools()
+QVector<Entry> systemTools()
 {
     auto v = catalog();
     v.erase(std::remove_if(v.begin(), v.end(), [](const AppEntry& e) { return e.target.isEmpty(); }), v.end());
     return v;
 }
 
-void mergeInto(QVector<AppEntry>& apps)
+QVector<Entry> mergeApps(const QVector<AppEntry>& scanned)
 {
     auto tools = systemTools();
-    for (auto& app : apps) {
+    QVector<Entry> apps;
+    apps.reserve(scanned.size() + tools.size());
+    for (const auto& source : scanned) {
+        Entry app{source, {}, {}, {}};
         if (app.target.startsWith(QStringLiteral("shell:AppsFolder\\Microsoft.WindowsTerminal_"), Qt::CaseInsensitive)
             || app.target.startsWith(QStringLiteral("shell:AppsFolder\\Microsoft.WindowsTerminalPreview_"), Qt::CaseInsensitive)) {
+            app.aliases << app.name << QStringLiteral("终端") << QStringLiteral("terminal");
             app.name = app.target.contains(QStringLiteral("TerminalPreview_"), Qt::CaseInsensitive)
                 ? QStringLiteral("Windows 终端预览版") : QStringLiteral("Windows 终端");
-            app.aliases = {QStringLiteral("终端"), QStringLiteral("terminal")};
             app.category = QStringLiteral("system");
         }
+        apps << app;
     }
     for (auto& tool : tools) {
         const auto key = QDir::fromNativeSeparators(tool.target);
@@ -156,9 +160,10 @@ void mergeInto(QVector<AppEntry>& apps)
         }), apps.end());
         apps << tool;
     }
+    return apps;
 }
 
-AppEntry systemEntry(const QString& id)
+Entry systemEntry(const QString& id)
 {
     if (id.isEmpty())
         return {};
@@ -182,19 +187,25 @@ bool isSettingsTarget(const QString& target)
     return false;
 }
 
-bool launchAction(const AppEntry& entry, bool admin)
+Entry launchCommand(Entry entry)
 {
-    if (entry.target.isEmpty() || !QFileInfo::exists(entry.target))
-        return false;
     if (entry.systemId == QLatin1String("hosts")) {
-        const QString editor = tool({}, QStringLiteral("notepad.exe")).target;
-        const QString args = QStringLiteral("\"%1\"").arg(QDir::toNativeSeparators(entry.target));
-        return admin ? Platform::launchAsAdmin(editor, args) : Platform::launch(editor, args, {}, true);
+        entry.args = QStringLiteral("\"%1\"").arg(QDir::toNativeSeparators(entry.target));
+        entry.target = tool({}, QStringLiteral("notepad.exe")).target;
     }
-    return !admin && Platform::launch(entry.target, entry.args, {}, true);
+    return entry;
 }
 
-bool aliasMatches(const AppEntry& app, const QString& query)
+bool launchAction(const Entry& entry, bool admin)
+{
+    if (!QFileInfo::exists(entry.target) || (admin && entry.systemId != QLatin1String("hosts")))
+        return false;
+    const auto command = launchCommand(entry);
+    return admin ? Platform::launchAsAdmin(command.target, command.args)
+                 : Platform::launch(command.target, command.args, {}, true);
+}
+
+bool aliasMatches(const Entry& app, const QString& query)
 {
     if (app.category != "system")
         return false;

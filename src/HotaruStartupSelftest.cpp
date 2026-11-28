@@ -4,6 +4,8 @@
 #include "platform/ResidentLock.h"
 #include "FileIndexer.h"
 #include "SearchWindow.h"
+#include "LauncherTheme.h"
+#include "Theme.h"
 #include "SettingsDialog.h"
 #include "PluginHost.h"
 #include "PluginStore.h"
@@ -27,6 +29,7 @@
 #include <QPointer>
 #include <QFileInfo>
 #include <QFile>
+#include <QTemporaryFile>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QProcess>
@@ -150,6 +153,11 @@ int runHotaruSearchSelftest()
         if (packagedTarget.isEmpty() && PinnedApps::isAppsFolderTarget(entry.launchPath))
             packagedTarget = entry.launchPath;
     }
+    const bool hasTerminal = appFixture.size() > 1;
+    const AppEntry staleTerminal{QStringLiteral("Terminal"),
+        QStringLiteral("shell:AppsFolder\\Microsoft.WindowsTerminal_fixture!App"), {}, {}, {}, QStringLiteral("appsfolder")};
+    if (!hasTerminal)
+        appFixture << staleTerminal;
     AppScanner::saveIndex(appFixture);
 
     WebEntry quick;
@@ -194,13 +202,11 @@ int runHotaruSearchSelftest()
           && appRows("defender", "Windows 安全中心") == 1 && appRows("proxy", "系统代理") == 1
           && appRows("bluetooth", "蓝牙") == 1 && appRows("printers", "打印机和扫描仪") == 1
           && appRows("系统剪贴板", "系统剪贴板设置") == 1);
-    if (appFixture.size() > 1)
+    if (hasTerminal)
         check("注册的 Windows 终端使用独立别名", appRows("terminal", "Windows 终端") == 1);
     else
         check("本机无 Windows 终端注册项时不显示入口", appRows("terminal", "Windows 终端") == 0);
-    QVector<AppEntry> terminalFixture{{QStringLiteral("Terminal"), QStringLiteral("shell:AppsFolder\\Microsoft.WindowsTerminal_fixture!App"),
-                                       {}, {}, {}, QStringLiteral("appsfolder")}};
-    SysTools::mergeInto(terminalFixture);
+    const auto terminalFixture = SysTools::mergeApps({staleTerminal});
     check("Windows 终端注册条目保留原始 AUMID 并补全别名",
           terminalFixture.first().name == QStringLiteral("Windows 终端")
           && SysTools::aliasMatches(terminalFixture.first(), QStringLiteral("终端"))
@@ -211,6 +217,15 @@ int runHotaruSearchSelftest()
           PinnedApps::isPinned(hosts) && PinnedApps::targetExists(hosts)
           && PinnedApps::canRunAdmin(hosts) && !PinnedApps::add(hosts)
           && !PinnedApps::supportsTarget(SysTools::systemEntry(QStringLiteral("hosts")).target));
+    QTemporaryFile hostsFixture(Utils::dataDir() + QStringLiteral("/hosts fixture-XXXXXX"));
+    const bool madeFixture = hostsFixture.open();
+    auto hostsEntry = SysTools::systemEntry(QStringLiteral("hosts"));
+    hostsEntry.target = hostsFixture.fileName();
+    const auto editor = SysTools::launchCommand(hostsEntry);
+    check("Hosts 通过系统记事本打开，含空格路径作为一个参数",
+          madeFixture && QFileInfo(editor.target).fileName() == QStringLiteral("notepad.exe")
+          && QFileInfo::exists(editor.target)
+          && editor.args == QStringLiteral("\"%1\"").arg(QDir::toNativeSeparators(hostsFixture.fileName())));
     check("设置 URI 固定并重新加载，拒绝未知 URI 和裸管理单元路径",
           PinnedApps::add(settings) && PinnedApps::isPinned(settings) && !PinnedApps::add(settings)
           && !PinnedApps::supportsTarget(QStringLiteral("ms-settings:unknown"))
@@ -390,6 +405,76 @@ int runHotaruSearchSelftest()
     query(QStringLiteral("paging "));
     if (QGuiApplication::platformName() == QLatin1String("offscreen")) {
         window.show();
+        const auto iconFor = [&window](const QString& key) {
+            for (int i = 0; i < window.resultCount(); ++i)
+                if (window.resultAt(i).target == key || window.resultAt(i).extra == key)
+                    return window.resultAt(i).icon;
+            return QIcon();
+        };
+        const auto visibleGlyph = [](const QIcon& icon, qreal scale) {
+            const auto pixmap = icon.pixmap(QSize(20, 20), scale);
+            const auto image = pixmap.toImage();
+            const auto ink = Theme::launcherColor("text");
+            int inkPixels = 0;
+            for (int y = 0; y < image.height(); ++y)
+                for (int x = 0; x < image.width(); ++x) {
+                    const QColor pixel = image.pixelColor(x, y);
+                    if (pixel.alpha() >= 155 && qAbs(pixel.lightness() - ink.lightness()) <= 4)
+                        ++inkPixels;
+                }
+            return image.width() == qRound(20 * scale) && image.height() == qRound(20 * scale)
+                && inkPixels > 4 && image.pixelColor(0, 0).alpha() == 0;
+        };
+        const auto* gear = window.findChild<QToolButton*>(QStringLiteral("hotaruSettings"));
+        auto* addPage = window.findChild<QToolButton*>(QStringLiteral("launcherAddPage"));
+        const auto* clipboardBack = window.findChild<QToolButton*>(QStringLiteral("clipHistoryBack"));
+        bool glyphs = gear && addPage && filterButton && clipboardBack;
+        const auto originalMode = Theme::current();
+        const QString shots = qEnvironmentVariable("HOTARU_SEARCH_AUDIT_DIR");
+        for (const auto mode : {Theme::Mode::Light, Theme::Mode::Dark}) {
+            Theme::setMode(mode);
+            query(QStringLiteral("paging"));
+            const auto more = iconFor("file-results:more");
+            const auto web = iconFor("search-engine");
+            if (!shots.isEmpty() && list) {
+                list->scrollToBottom();
+                const auto name = mode == Theme::Mode::Light ? QStringLiteral("search-light.png")
+                                                            : QStringLiteral("search-dark.png");
+                check("保存搜索结果图标验收截图",
+                      QDir().mkpath(shots) && window.grab().save(QDir(shots).filePath(name)));
+            }
+            query(QStringLiteral("paging type:file"));
+            const auto back = iconFor("file-results:back");
+            query(QStringLiteral("rescan"));
+            const auto refresh = iconFor("rescan");
+            if (addPage && filterButton && clipboardBack) {
+                const QIcon icons[] = {more, web, back, refresh, addPage->icon(), filterButton->icon(), clipboardBack->icon()};
+                for (const qreal scale : {1., 1.5, 2.})
+                    for (size_t i = 0; i < std::size(icons); ++i)
+                        if (!visibleGlyph(icons[i], scale)) {
+                            glyphs = false;
+                            std::printf("  图标 %zu，缩放 %.1f，%s\n", i + 1, scale, Theme::name(mode));
+                        }
+            }
+        }
+        Theme::setMode(originalMode);
+        check("清晰线框适配浅深色和 100%／150%／200% 缩放", glyphs);
+        const QToolButton* controls[] = {gear, addPage, filterButton, clipboardBack};
+        check("设置、筛选、返回及新增页支持键盘焦点和辅助名称",
+              std::all_of(std::begin(controls), std::end(controls), [](const QToolButton* button) {
+                  return button && button->focusPolicy() == Qt::StrongFocus && !button->accessibleName().isEmpty();
+              }));
+        query(QString());
+        const auto beforePages = PinnedApps::config();
+        if (addPage) {
+            QKeyEvent down(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier);
+            QKeyEvent up(QEvent::KeyRelease, Qt::Key_Space, Qt::NoModifier);
+            QCoreApplication::sendEvent(addPage, &down);
+            QCoreApplication::sendEvent(addPage, &up);
+        }
+        check("新增页面的线框按钮支持键盘激活",
+              PinnedApps::pageCount(PinnedApps::config()) == PinnedApps::pageCount(beforePages) + 1);
+        PinnedApps::saveConfig(beforePages);
         query(QStringLiteral("paging"));
         bool selectedType = false;
         if (filterButton) {

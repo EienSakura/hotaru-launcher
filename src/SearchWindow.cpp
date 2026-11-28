@@ -48,6 +48,7 @@
 #include <QFrame>
 #include <QGridLayout>
 #include <QGuiApplication>
+#include <QIconEngine>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeyEvent>
@@ -84,24 +85,117 @@
 
 namespace {
 
-enum class ActionGlyph { Gear, Folder, Pin, Check };
+enum class ActionGlyph { Gear, Locate, Pin, Check, More, Globe, Back, Filter, Refresh, History, Add };
+
 void drawGlyph(QPainter& p,const QRectF& box,ActionGlyph glyph)
 {
-    p.save();p.setRenderHint(QPainter::Antialiasing);p.translate(box.center());p.scale(box.width()/24,box.height()/24);
-    p.setPen(QPen(Theme::launcherColor("text"),1.6,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p.setBrush(Qt::NoBrush);
-    if (glyph==ActionGlyph::Gear) {
-        p.drawEllipse(QPointF(),6.8,6.8);p.drawEllipse(QPointF(),2.6,2.6);
-        for (int i=0;i<8;++i) {p.drawLine(QPointF(0,-7),QPointF(0,-9));p.rotate(45);}
-    } else if (glyph==ActionGlyph::Folder) {
-        QPainterPath path;path.moveTo(-9,-5);path.lineTo(-3,-5);path.lineTo(-1,-2);path.lineTo(9,-2);
-        path.lineTo(9,7);path.lineTo(-9,7);path.closeSubpath();p.drawPath(path);
-        p.drawLine(QPointF(0,-7),QPointF(7,-7));p.drawLine(QPointF(7,-7),QPointF(7,-4));
-    } else if (glyph==ActionGlyph::Pin) {
-        QPainterPath path;path.moveTo(-5,-8);path.lineTo(5,-8);path.lineTo(4,-1);path.lineTo(7,2);
-        path.lineTo(-7,2);path.lineTo(-4,-1);path.closeSubpath();p.drawPath(path);p.drawLine(QPointF(0,2),QPointF(0,9));
-    } else {p.drawLine(QPointF(-7,0),QPointF(-2,5));p.drawLine(QPointF(-2,5),QPointF(8,-6));}
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing);
+    p.translate(box.center());
+    const qreal scale = qMin(box.width(), box.height()) / 24;
+    p.scale(scale, scale);
+    p.setPen(QPen(Theme::launcherColor("text"), 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+    const auto line = [&p](qreal x1, qreal y1, qreal x2, qreal y2) {
+        p.drawLine(QPointF(x1, y1), QPointF(x2, y2));
+    };
+    const auto polyline = [&p](const QPolygonF& points) { p.drawPolyline(points); };
+    switch (glyph) {
+    case ActionGlyph::Gear:
+        p.drawEllipse(QPointF(), 6.8, 6.8);
+        p.drawEllipse(QPointF(), 2.6, 2.6);
+        for (int i = 0; i < 8; ++i) {
+            line(0, -7, 0, -9);
+            p.rotate(45);
+        }
+        break;
+    case ActionGlyph::Locate:
+        p.drawEllipse(QPointF(), 6.8, 6.8);
+        p.drawEllipse(QPointF(), 2, 2);
+        for (int i = 0; i < 4; ++i) {
+            line(0, -10, 0, -6.8);
+            p.rotate(90);
+        }
+        break;
+    case ActionGlyph::Pin:
+        polyline({{-5,-8}, {5,-8}, {4,-1}, {7,2}, {-7,2}, {-4,-1}, {-5,-8}});
+        line(0, 2, 0, 9);
+        break;
+    case ActionGlyph::Check:
+        polyline({{-7,0}, {-2,5}, {8,-6}});
+        break;
+    case ActionGlyph::More:
+        line(-9, -6, 8, -6);
+        line(-9, 0, 0, 0);
+        line(-9, 6, 0, 6);
+        line(3, 3, 10, 3);
+        line(6.5, -0.5, 6.5, 6.5);
+        break;
+    case ActionGlyph::Globe:
+        p.drawEllipse(QPointF(), 8.5, 8.5);
+        p.drawEllipse(QPointF(), 3.8, 8.5);
+        line(-8.5, 0, 8.5, 0);
+        break;
+    case ActionGlyph::Back:
+        line(-7, 0, 8, 0);
+        polyline({{-1,-6}, {-7,0}, {-1,6}});
+        break;
+    case ActionGlyph::Filter:
+        line(-8, -6, 8, -6);
+        line(-6, 0, 6, 0);
+        line(-3, 6, 3, 6);
+        break;
+    case ActionGlyph::Refresh:
+        p.drawArc(QRectF(-8, -8, 16, 16), 35 * 16, 305 * 16);
+        polyline({{9,-8}, {7,-2}, {1,-3}});
+        break;
+    case ActionGlyph::History:
+        p.drawArc(QRectF(-8, -8, 16, 16), 215 * 16, 305 * 16);
+        polyline({{-8,-8}, {-8,-2}, {-2,-2}});
+        polyline({{0,-4}, {0,0}, {4,2}});
+        break;
+    case ActionGlyph::Add:
+        line(-6, 0, 6, 0);
+        line(0, -6, 0, 6);
+        break;
+    }
     p.restore();
 }
+
+class LauncherGlyphEngine : public QIconEngine {
+public:
+    explicit LauncherGlyphEngine(ActionGlyph glyph) : m_glyph(glyph) {}
+    QIconEngine* clone() const override { return new LauncherGlyphEngine(m_glyph); }
+    void paint(QPainter* painter, const QRect& rect, QIcon::Mode mode, QIcon::State) override
+    {
+        painter->save();
+        if (mode == QIcon::Disabled) painter->setOpacity(painter->opacity() * 0.5);
+        drawGlyph(*painter, rect, m_glyph);
+        painter->restore();
+    }
+    QPixmap pixmap(const QSize& size, QIcon::Mode mode, QIcon::State state) override
+    {
+        QPixmap result(size);
+        result.fill(Qt::transparent);
+        QPainter painter(&result);
+        paint(&painter, QRect(QPoint(), size), mode, state);
+        return result;
+    }
+    QPixmap scaledPixmap(const QSize& size, QIcon::Mode mode, QIcon::State state, qreal scale) override
+    {
+        auto result = pixmap(size * scale, mode, state);
+        result.setDevicePixelRatio(scale);
+        return result;
+    }
+private:
+    ActionGlyph m_glyph;
+};
+
+QIcon glyphIcon(ActionGlyph glyph)
+{
+    return QIcon(new LauncherGlyphEngine(glyph));
+}
+
 class GearButton : public QToolButton {
 public:
     using QToolButton::QToolButton;
@@ -114,7 +208,24 @@ public:
 };
 class PageBar : public QWidget {
 public:
-    explicit PageBar(QWidget* parent):QWidget(parent) {setObjectName("hotaruPages");setMouseTracking(true);setCursor(Qt::PointingHandCursor);}
+    explicit PageBar(QWidget* parent):QWidget(parent)
+    {
+        setObjectName("hotaruPages");
+        setMouseTracking(true);
+        setCursor(Qt::PointingHandCursor);
+        auto* add = new QToolButton(this);
+        add->setObjectName(QStringLiteral("launcherAddPage"));
+        add->setAccessibleName(QStringLiteral("新建空白页"));
+        add->setToolTip(QStringLiteral("新建空白页"));
+        add->setFocusPolicy(Qt::StrongFocus);
+        add->setGeometry(118, 0, 26, 28);
+        add->setIcon(glyphIcon(ActionGlyph::Add));
+        add->setIconSize(QSize(16, 16));
+        Theme::bindLauncher(add,
+            "QToolButton{background:transparent;border:1px solid transparent;border-radius:8px;}"
+            "QToolButton:hover{background:@card;}QToolButton:focus{border-color:@accent;}");
+        connect(add, &QToolButton::clicked, this, [this] { if (request) request(count, true); });
+    }
     std::function<void(int,bool)> request;
     std::function<void()> removePage;
     int page=0,count=1;
@@ -130,7 +241,6 @@ protected:
             const int x=direction<0?13:105;
             p.drawLine(x-direction*2,y-4,x+direction*2,y);p.drawLine(x+direction*2,y,x-direction*2,y+4);
         }
-        p.setPen(QPen(Theme::launcherColor("muted"),1.2,Qt::SolidLine,Qt::RoundCap));p.drawLine(127,y,135,y);p.drawLine(131,y-4,131,y+4);
     }
     void mouseReleaseEvent(QMouseEvent* e) override {
         if (e->button()!=Qt::LeftButton || !rect().contains(e->pos()) || !request) return;
@@ -246,7 +356,7 @@ public:
                 drawGlyph(*p, QRectF(button.center().x() - 9, button.center().y() - 9, 18, 18), glyph);
             };
             if (!PinnedApps::revealLabel(m_w->resultPinnedApp(r)).isEmpty())
-                drawAction(false, ActionGlyph::Folder);
+                drawAction(false, ActionGlyph::Locate);
             if (m_w->canPinResult(r)) {
                 drawAction(true, PinnedApps::isPinned(m_w->resultPinnedApp(r)) ? ActionGlyph::Check : ActionGlyph::Pin);
             }
@@ -384,7 +494,7 @@ QString usageKey(const QString& lnkPath, const QString& target)
     return lnkPath.isEmpty() ? target : lnkPath;
 }
 
-int scoreApp(const AppEntry& a, const QString& low)
+int scoreApp(const SysTools::Entry& a, const QString& low)
 {
     if (SysTools::aliasMatches(a, low))
         return 0;
@@ -421,8 +531,7 @@ SearchWindow::SearchWindow(QWidget* parent)
     setWindowTitle(BuildChannel::displayName() + QStringLiteral(" 搜索"));
     buildUi();
     loadUsage();
-    m_apps = AppScanner::loadIndex();
-    SysTools::mergeInto(m_apps);
+    m_apps = SysTools::mergeApps(AppScanner::loadIndex());
 
     auto& index = FileIndexer::instance();
     connect(&index, &FileIndexer::indexingStarted, this, [this] {
@@ -464,12 +573,14 @@ void SearchWindow::buildUi()
     // 右侧齿轮：打开配置页面
     m_settingsBtn = new GearButton(this);
     m_settingsBtn->setToolTip("设置");
+    m_settingsBtn->setAccessibleName(QStringLiteral("设置"));
+    m_settingsBtn->setFocusPolicy(Qt::StrongFocus);
     m_settingsBtn->setCursor(Qt::PointingHandCursor);
     m_settingsBtn->setObjectName(QStringLiteral("hotaruSettings"));
     m_settingsBtn->setFixedSize(28, 28);
     Theme::bindLauncher(m_settingsBtn,
-        "QToolButton{background:transparent;border:none;color:@groupText;font-size:20px;}"
-        "QToolButton:hover{color:@editText;background:@card;border-radius:8px;}");
+        "QToolButton{background:transparent;border:1px solid transparent;border-radius:8px;}"
+        "QToolButton:hover{background:@card;}QToolButton:focus{border-color:@accent;}");
 
     auto* inputRow = m_inputRow = new QWidget(this);
     inputRow->setStyleSheet("background:transparent;");
@@ -478,7 +589,10 @@ void SearchWindow::buildUi()
     inputLay->setSpacing(2);
     m_clipHistoryBack = new QToolButton(inputRow);
     m_clipHistoryBack->setObjectName(QStringLiteral("clipHistoryBack"));
-    m_clipHistoryBack->setText(QStringLiteral("‹ 返回"));
+    m_clipHistoryBack->setText(QStringLiteral("返回"));
+    m_clipHistoryBack->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_clipHistoryBack->setIcon(glyphIcon(ActionGlyph::Back));
+    m_clipHistoryBack->setIconSize(QSize(17, 17));
     m_clipHistoryBack->setAccessibleName(QStringLiteral("返回剪贴板预览"));
     m_clipHistoryBack->setToolTip(QStringLiteral("返回剪贴板预览（Esc）"));
     m_clipHistoryBack->setFocusPolicy(Qt::StrongFocus);
@@ -494,6 +608,9 @@ void SearchWindow::buildUi()
     m_fileFilter = new QToolButton(inputRow);
     m_fileFilter->setObjectName(QStringLiteral("launcherFileFilter"));
     m_fileFilter->setText(QStringLiteral("筛选"));
+    m_fileFilter->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_fileFilter->setIcon(glyphIcon(ActionGlyph::Filter));
+    m_fileFilter->setIconSize(QSize(17, 17));
     m_fileFilter->setAccessibleName(QStringLiteral("筛选文件类型"));
     m_fileFilter->setToolTip(QStringLiteral("筛选文件类型"));
     m_fileFilter->setFocusPolicy(Qt::StrongFocus);
@@ -1335,7 +1452,7 @@ void SearchWindow::pinnedMenu(const QString& id,const QPoint& globalPos)
         menu.addAction(app.targetPath == QLatin1String("system:hosts") ? QStringLiteral("以管理员身份编辑 Hosts")
             : QStringLiteral("以管理员身份运行"),this,[invoke]{invoke(true);});
     if (const auto label = PinnedApps::revealLabel(app); !label.isEmpty())
-        menu.addAction(label,this,[app]{PinnedApps::reveal(app);});
+        menu.addAction(glyphIcon(ActionGlyph::Locate), label, this, [app]{PinnedApps::reveal(app);});
     menu.addSeparator();
     menu.addAction(QStringLiteral("重命名…"),this,[this,id]{renamePinned(id);});
     menu.addAction(QStringLiteral("属性…"),this,[this,id]{if (PinnedApps::editProperties(id,this)) runSearch();});
@@ -1773,6 +1890,8 @@ void SearchWindow::rebuildList()
             it->setText(r.title);
         } else {
             it->setData(Qt::UserRole, i);
+            it->setData(Qt::AccessibleTextRole, r.title);
+            it->setData(Qt::AccessibleDescriptionRole, r.subtitle);
         }
         if (firstActionable < 0 && r.actionable && !r.isSection)
             firstActionable = i;
@@ -1803,8 +1922,11 @@ void SearchWindow::runSearch()
     m_filePreview = cfg.value("search/filePreview", 8).toInt();
     if (m_filePreview != 12 && m_filePreview != 20) m_filePreview = 8;
     m_webFallbackMode = cfg.value("search/webFallback", "always").toString();
+    if (m_webFallbackMode != QLatin1String("empty") && m_webFallbackMode != QLatin1String("off"))
+        m_webFallbackMode = QStringLiteral("always");
     m_fileTypeLabel.clear();
     m_fileFilter->setText(QStringLiteral("筛选"));
+    m_fileFilter->setAccessibleDescription({});
     m_fileFilter->setVisible(cfg.value("search/showTypeFilter", true).toBool());
     m_defaultFileType.clear();
     m_interpretFileFilters = true;
@@ -1905,7 +2027,7 @@ void SearchWindow::runSearch()
         r.title = "rescan — 重新扫描应用与文件索引";
         r.subtitle = "按 Enter 开始（桌面/开始菜单快捷方式 + 常用目录文件索引）";
         r.target = "rescan";
-        r.icon = letterIcon("⟳", QColor(46, 160, 88));
+        r.icon = glyphIcon(ActionGlyph::Refresh);
         addItem(r);
         rebuildList();
         return;
@@ -1964,6 +2086,7 @@ void SearchWindow::runSearch()
         labels.removeDuplicates();
         m_fileTypeLabel = labels.join(QStringLiteral(" · "));
         m_fileFilter->setText(m_fileTypeLabel);
+        m_fileFilter->setAccessibleDescription(m_fileTypeLabel);
         rebuildList();
         startFileSearch(q);
         return;
@@ -2027,9 +2150,12 @@ void SearchWindow::runSearch()
     // 直达命中没有和应用命中没有 —— 在发射点之后才算就来不及了。
     struct Match { int score; int idx; };    QVector<Match> ms;
     for (int i = 0; i < m_apps.size(); ++i) {
-        const int s = scoreApp(m_apps[i], low);
-        if (s >= 0)
-            ms.append({s, i});
+        const auto& app = m_apps[i];
+        const int s = scoreApp(app, low);
+        if (s < 0 || (app.category == QLatin1String("system") && PinnedApps::isAppsFolderTarget(app.target)
+                      && !PinnedApps::supportsTarget(app.target)))
+            continue;
+        ms.append({s, i});
     }
     std::sort(ms.begin(), ms.end(), [this](const Match& a, const Match& b) {
         const bool sa = m_apps[a.idx].category == QLatin1String("system");
@@ -2155,7 +2281,7 @@ void SearchWindow::runSearch()
     QStringList systemTargets;
     int shownApps = 0;
     for (int k = 0; k < ms.size() && shownApps < 8; ++k) {
-        const AppEntry& a = m_apps[ms[k].idx];
+        const auto& a = m_apps[ms[k].idx];
         if (!a.target.isEmpty()) {
             const QString key = QDir::cleanPath(QDir::fromNativeSeparators(a.target)).toCaseFolded()
                                 + QLatin1Char('\n') + a.args.trimmed();
@@ -2221,12 +2347,13 @@ void SearchWindow::addWebFallback(const QString& query)
     row.title = QStringLiteral("用搜索引擎搜索 “%1”").arg(query);
     row.target = WebShortcuts::engineSearchUrl(query);
     row.subtitle = row.target;
-    row.icon = letterIcon("搜", QColor(136, 87, 229));
+    row.icon = glyphIcon(ActionGlyph::Globe);
     addItem(row);
 }
 
 void SearchWindow::showFileFilters()
 {
+    flushSearch();
     QMenu menu(m_fileFilter);
     Theme::bindLauncherMenu(&menu);
     auto* choices = new QActionGroup(&menu);
@@ -2252,7 +2379,8 @@ void SearchWindow::showFileFilters()
     }
     if (m_fileLimit) {
         menu.addSeparator();
-        menu.addAction(QStringLiteral("清除筛选并返回综合搜索"), this, &SearchWindow::leaveFileResults);
+        menu.addAction(glyphIcon(ActionGlyph::Back), QStringLiteral("清除筛选并返回综合搜索"),
+                       this, &SearchWindow::leaveFileResults);
     }
     m_menu = &menu;
     menu.exec(m_fileFilter->mapToGlobal(QPoint(0, m_fileFilter->height())));
@@ -2312,15 +2440,16 @@ void SearchWindow::updateFileResults(const QVector<FileEntry>& files, bool hasMo
         return row.kind == SearchResult::Web && row.extra == QLatin1String("search-engine");
     });
     int pos = int(std::distance(m_results.cbegin(), where));
-    const auto action = [this, &pos](const QString& title, const QString& target) {
+    const auto action = [this, &pos](const QString& title, const QString& target, ActionGlyph glyph) {
         SearchResult row;
         row.kind = SearchResult::Command;
         row.title = title;
         row.target = target;
+        row.icon = glyphIcon(glyph);
         m_results.insert(pos++, row);
     };
     if (m_fileLimit)
-        action(QStringLiteral("返回综合搜索 · %1").arg(m_fileTypeLabel), QStringLiteral("file-results:back"));
+        action(QStringLiteral("返回综合搜索 · %1").arg(m_fileTypeLabel), QStringLiteral("file-results:back"), ActionGlyph::Back);
     if (!files.isEmpty()) {
         SearchResult head;
         head.actionable = false;
@@ -2348,7 +2477,7 @@ void SearchWindow::updateFileResults(const QVector<FileEntry>& files, bool hasMo
     }
     if (hasMore)
         action(m_fileLimit ? QStringLiteral("继续加载文件") : QStringLiteral("查看更多文件"),
-               QStringLiteral("file-results:more"));
+               QStringLiteral("file-results:more"), ActionGlyph::More);
     if (conditionalWeb && !m_fileLimit && files.isEmpty()
         && std::none_of(m_results.cbegin(), m_results.cend(), [](const SearchResult& row) {
             return row.actionable && !row.isSection;
@@ -2523,7 +2652,7 @@ void SearchWindow::showClipboardResults()
         row.kind = SearchResult::Command;
         row.title = history ? QStringLiteral("加载更多") : QStringLiteral("打开完整记录");
         row.subtitle = history ? QString{} : QStringLiteral("Enter 恢复 · Ctrl+Enter 粘贴 · 完整记录支持筛选");
-        row.icon = letterIcon(QStringLiteral("历"), QColor(90, 112, 159));
+        row.icon = glyphIcon(history ? ActionGlyph::More : ActionGlyph::History);
         row.target = history ? QStringLiteral("clip:next") : QStringLiteral("clip:more");
         addItem(row);
     }
@@ -2758,8 +2887,7 @@ void SearchWindow::startScan(bool quiet, bool forceDeep, bool sequential)
     });
     auto* watcher = new QFutureWatcher<QVector<AppEntry>>(this);
     connect(watcher, &QFutureWatcher<QVector<AppEntry>>::finished, this, [this, watcher, quiet, sequential, forceDeep] {
-        m_apps = watcher->result();
-        SysTools::mergeInto(m_apps);
+        m_apps = SysTools::mergeApps(watcher->result());
         watcher->deleteLater();
         m_scanning.storeRelaxed(0);
         Utils::log(QString("scan finished: %1 apps").arg(m_apps.size()));
@@ -2858,7 +2986,9 @@ void SearchWindow::openContextMenu(const QPoint& globalPos)
 
     if (canPinResult(r)) {
         const bool exists=PinnedApps::isPinned(resultPinnedApp(r));
-        m_menu->addAction(exists?QStringLiteral("已固定"):QStringLiteral("固定到面板"),this,[this,idx]{resultAction(idx,true);})->setEnabled(!exists);
+        m_menu->addAction(glyphIcon(exists ? ActionGlyph::Check : ActionGlyph::Pin),
+            exists ? QStringLiteral("已固定") : QStringLiteral("固定到面板"), this,
+            [this, idx]{resultAction(idx, true);})->setEnabled(!exists);
     }
     if (r.kind == SearchResult::App) {
         const auto app = resultPinnedApp(r);
@@ -2878,7 +3008,7 @@ void SearchWindow::openContextMenu(const QPoint& globalPos)
         m_menu->addSeparator();
         const auto label = PinnedApps::revealLabel(app);
         if (!label.isEmpty())
-            m_menu->addAction(label, this, [app, where] {
+            m_menu->addAction(glyphIcon(ActionGlyph::Locate), label, this, [app, where] {
                 if (PinnedApps::isSystemTarget(app)) PinnedApps::reveal(app);
                 else Platform::reveal(where);
             });
@@ -2896,7 +3026,7 @@ void SearchWindow::openContextMenu(const QPoint& globalPos)
             });
             m_menu->addSeparator();
         }
-        m_menu->addAction(QStringLiteral("打开所在文件夹"), this, [t = r.target] {
+        m_menu->addAction(glyphIcon(ActionGlyph::Locate), QStringLiteral("打开所在文件夹"), this, [t = r.target] {
             Platform::reveal(t);
         });
         m_menu->addAction(QStringLiteral("复制路径"), this, [t = r.target] {

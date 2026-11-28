@@ -898,24 +898,25 @@ ConfigPage::ConfigPage(QWidget* parent)
     m_engine->addItem("Google", "google");
     m_engine->addItem("必应", "bing");
     m_engine->addItem("DuckDuckGo", "duckduckgo");
-    auto* engineRow = new QWidget(search);
-    auto* engineLay = new QHBoxLayout(engineRow);
-    engineLay->setContentsMargins(0, 0, 0, 0);
-    engineLay->addStretch(1);
-    m_engine->setMinimumWidth(150);
-    engineLay->addWidget(m_engine);
-    searchLayout->addRow("默认搜索引擎：", engineRow);
+    const auto addSearchChoice = [](QFormLayout* form, const QString& label, QComboBox* combo) {
+        auto* row = new QHBoxLayout;
+        row->addStretch(1);
+        combo->setMinimumWidth(170);
+        row->addWidget(combo);
+        form->addRow(label, row);
+    };
+    addSearchChoice(searchLayout, QStringLiteral("默认搜索引擎"), m_engine);
     m_filePreview = new SettingsComboBox(search);
     m_filePreview->setObjectName(QStringLiteral("settingsFilePreview"));
     for (const int count : {8, 12, 20})
         m_filePreview->addItem(QStringLiteral("%1 条").arg(count), count);
-    searchLayout->addRow(QStringLiteral("综合搜索文件预览"), m_filePreview);
+    addSearchChoice(searchLayout, QStringLiteral("综合搜索文件预览"), m_filePreview);
     m_webFallback = new SettingsComboBox(search);
     m_webFallback->setObjectName(QStringLiteral("settingsWebFallback"));
     m_webFallback->addItem(QStringLiteral("始终显示"), "always");
     m_webFallback->addItem(QStringLiteral("本地无结果时显示"), "empty");
     m_webFallback->addItem(QStringLiteral("关闭"), "off");
-    searchLayout->addRow(QStringLiteral("网页搜索兜底"), m_webFallback);
+    addSearchChoice(searchLayout, QStringLiteral("网页搜索兜底"), m_webFallback);
 
     auto* filterGroup = new QGroupBox(QStringLiteral("文件筛选"), searchBody);
     auto* filterLayout = new QFormLayout(filterGroup);
@@ -926,7 +927,7 @@ ConfigPage::ConfigPage(QWidget* parent)
     m_defaultFileType->setObjectName(QStringLiteral("settingsDefaultFileType"));
     for (const auto& option : FileFilters::options())
         m_defaultFileType->addItem(option.label, option.id);
-    filterLayout->addRow(QStringLiteral("文件视图默认类型"), m_defaultFileType);
+    addSearchChoice(filterLayout, QStringLiteral("文件视图默认类型"), m_defaultFileType);
     auto* syntaxExamples = new QLabel(QStringLiteral("类型筛选  type:图片、报告 | 图片\n后缀筛选  ext:png;jpg;mp4、旅行 png|jpg|mp4"), filterGroup);
     syntaxExamples->setObjectName(QStringLiteral("muted"));
     syntaxExamples->setWordWrap(true);
@@ -1616,8 +1617,10 @@ void ConfigPage::refreshAppearance()
     for (const PinnedApp& app : pinnedApps) {
         auto* item = new QListWidgetItem(m_pinnedApps);
         item->setData(Qt::UserRole, app.id);
-        const QString kind = PinnedApps::targetType(app) == QLatin1String("folder")
-            ? QStringLiteral("磁盘文件夹") : QStringLiteral("程序或脚本");
+        const auto type = PinnedApps::targetType(app);
+        const QString kind = type == QLatin1String("folder") ? QStringLiteral("磁盘文件夹")
+            : type == QLatin1String("appsfolder") ? QStringLiteral("Windows 应用")
+            : PinnedApps::isSystemTarget(app) ? QStringLiteral("系统入口") : QStringLiteral("程序或脚本");
         item->setSizeHint(QSize(0, kPinnedRowHeight));
         item->setData(Qt::AccessibleTextRole, app.title);
         QString scope=QStringLiteral("主面板");
