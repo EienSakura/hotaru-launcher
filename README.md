@@ -8,7 +8,7 @@
 
 [下载安装](https://github.com/EienSakura/hotaru-launcher/releases/latest) · [使用指南](docs/usage.md) · [主题包](https://github.com/EienSakura/hotaru-launcher/releases/tag/v1.0.0#assets) · [功能变更](docs/changes.md)
 
-**本分支版本 1.1.1**
+**本分支版本 1.1.2**
 
 </div>
 

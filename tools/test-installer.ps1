@@ -56,17 +56,24 @@ foreach ($file in 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcrunti
 }
 Write-Output "PASS $version 首次安装、启动和运行库"
 
-if ($version -eq '1.1.1') {
+$upgradeFixtures = @{
+    '1.1.1' = @{ Version = '1.1.0'; Hash = '726AA64E7948E879ADF3F52579FE5C1819121EA91DA2181D8936F58E925A0CB1' }
+    '1.1.2' = @{ Version = '1.1.1'; Hash = '59ACAE33BD0A2D3958CD3BA9B4E93C06C470F5CF7B68CC880D69A1C15FBBFAA4' }
+}
+$previousRelease = $upgradeFixtures[$version]
+if ($previousRelease) {
     Invoke-Setup (Join-Path $target 'unins000.exe') 'uninstall-fresh' -Uninstall
-    $previous = Join-Path $fixture 'Hotaru-1.1.0-setup.exe'
-    Invoke-WebRequest -Uri 'https://github.com/EienSakura/hotaru-launcher/releases/download/v1.1.0/Hotaru-1.1.0-setup.exe' `
+    $previousVersion = $previousRelease.Version
+    $previousName = "Hotaru-$previousVersion-setup.exe"
+    $previous = Join-Path $fixture $previousName
+    Invoke-WebRequest -Uri "https://github.com/EienSakura/hotaru-launcher/releases/download/v$previousVersion/$previousName" `
         -OutFile $previous -TimeoutSec 60 -MaximumRetryCount 2
     $previousHash = (Get-FileHash -LiteralPath $previous).Hash
-    if ($previousHash -ne '726AA64E7948E879ADF3F52579FE5C1819121EA91DA2181D8936F58E925A0CB1') {
-        throw "用于升级验收的 1.1.0 安装包摘要不符：$previousHash"
+    if ($previousHash -ne $previousRelease.Hash) {
+        throw "用于升级验收的 $previousVersion 安装包摘要不符：$previousHash"
     }
     Invoke-Setup $previous 'previous'
-    Test-InstalledVersion '1.1.0'
+    Test-InstalledVersion $previousVersion
     $config = Join-Path $env:LTOOL_DATA_DIR 'hotaru/config.json'
     $installedPlugin = Join-Path $target 'ltool-plugins/fixture.disabled'
     New-Item -ItemType Directory -Path (Split-Path $config) -Force | Out-Null
@@ -79,5 +86,5 @@ if ($version -eq '1.1.1') {
     if ((Get-FileHash -LiteralPath $config).Hash -ne $configHash -or (Get-FileHash -LiteralPath $installedPlugin).Hash -ne $pluginHash) {
         throw '覆盖安装修改了面板配置或插件目录中的原有文件。'
     }
-    Write-Output 'PASS 1.1.0 覆盖升级、启动及数据保留'
+    Write-Output "PASS $previousVersion 覆盖升级至 $version、启动及数据保留"
 }
