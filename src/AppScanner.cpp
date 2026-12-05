@@ -354,7 +354,9 @@ QVector<AppEntry> scan()
         e.name = p.name;
         e.lnkPath = p.launchPath;
         e.category = "appsfolder";
-        if (!p.iconSrc.isEmpty())
+        // 打包应用的图标可由 Shell 项直接提供，部分应用没有独立的图标资源路径。
+        e.iconFile = iconCachePng(p.launchPath, 0);
+        if (e.iconFile.isEmpty() && !p.iconSrc.isEmpty())
             e.iconFile = iconCachePng(p.iconSrc, p.iconIndex);
         all.append(e);
         ++pkgAdded;

@@ -5,7 +5,7 @@
 
 #include "AppScanner.h"
 
-// Windows 内置面板/工具（控制面板、MSC 管理单元、系统 exe、ms-settings 设置页）。
+// Windows 内置面板和工具，包括虚拟文件夹、控制面板、MSC、系统 exe 和设置页。
 // 系统入口与别名仅用于宿主的内存索引，不写入 apps.json。
 namespace SysTools {
 
@@ -19,6 +19,7 @@ QVector<Entry> systemTools();
 QVector<Entry> mergeApps(const QVector<AppEntry>& scanned);
 Entry systemEntry(const QString& id);
 bool isSettingsTarget(const QString& target);
+bool isActionAvailable(const Entry& entry);
 Entry launchCommand(Entry entry);
 bool launchAction(const Entry& entry, bool admin = false);
 bool aliasMatches(const Entry& app, const QString& query);

@@ -1847,7 +1847,7 @@ void SearchWindow::addItem(const SearchResult& r)
     const auto pinned=resultPinnedApp(r);
     QString path=pinned.iconPath.isEmpty()?pinned.targetPath:pinned.iconPath;
     if (r.kind==SearchResult::App && !PinnedApps::isSystemTarget(pinned)) path=r.extra.isEmpty()?r.target:r.extra;
-    if (path.isEmpty() || PinnedApps::isAppsFolderTarget(path)) return;
+    if (path.isEmpty()) return;
     const qreal dpr=devicePixelRatioF();
     Utils::requestFileIcon(path,qCeil(28*dpr),this,[this,index,sequence,dpr](const QImage& image) {
         if (sequence!=m_searchSeq || index>=m_results.size() || image.isNull()) return;
@@ -2272,12 +2272,12 @@ void SearchWindow::runSearch()
         r.target = a.target;
         r.extra = a.lnkPath;
         r.systemId = a.systemId;
-        r.appIconPath = a.iconFile;
-        if (!a.iconFile.isEmpty())
+        if (!a.iconFile.isEmpty() && QFileInfo::exists(a.iconFile)) {
+            r.appIconPath = a.iconFile;
             r.icon = QIcon(a.iconFile);
-        else if (a.category == QLatin1String("system")
-                 || a.category == QLatin1String("appsfolder"))
+        } else if (a.category == QLatin1String("system") || a.category == QLatin1String("appsfolder")) {
             r.icon = Utils::letterIcon(a.name, QColor(31, 141, 160));
+        }
         addItem(r);
     }
 

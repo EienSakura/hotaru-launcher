@@ -151,17 +151,26 @@ int runHotaruSearchSelftest()
     QVector<AppEntry> appFixture{duplicate};
     const auto registered = Platform::packagedApps(false);
     QString packagedTarget;
+    Platform::PackagedApp iconFixture;
     for (const auto& entry : registered) {
         if (entry.launchPath.startsWith(QStringLiteral("shell:AppsFolder\\Microsoft.WindowsTerminal_"), Qt::CaseInsensitive))
             appFixture << AppEntry{entry.name, entry.launchPath, {}, {}, {}, QStringLiteral("appsfolder")};
         if (packagedTarget.isEmpty() && PinnedApps::isAppsFolderTarget(entry.launchPath))
             packagedTarget = entry.launchPath;
+        if (entry.aumid.startsWith(QLatin1String("OpenAI.Codex_"), Qt::CaseInsensitive)
+            || (iconFixture.aumid.isEmpty()
+                && entry.aumid.startsWith(QLatin1String("Microsoft.WindowsCalculator_"), Qt::CaseInsensitive)))
+            iconFixture = entry;
     }
     const bool hasTerminal = appFixture.size() > 1;
     const AppEntry staleTerminal{QStringLiteral("Terminal"),
         QStringLiteral("shell:AppsFolder\\Microsoft.WindowsTerminal_fixture!App"), {}, {}, {}, QStringLiteral("appsfolder")};
     if (!hasTerminal)
         appFixture << staleTerminal;
+    if (!iconFixture.aumid.isEmpty()) {
+        appFixture << AppEntry{iconFixture.name, {}, {}, iconFixture.launchPath,
+                               Utils::iconsDir() + QStringLiteral("/missing.png"), QStringLiteral("appsfolder")};
+    }
     AppScanner::saveIndex(appFixture);
 
     WebEntry quick;
@@ -206,6 +215,43 @@ int runHotaruSearchSelftest()
           && appRows("defender", "Windows 安全中心") == 1 && appRows("proxy", "系统代理") == 1
           && appRows("bluetooth", "蓝牙") == 1 && appRows("printers", "打印机和扫描仪") == 1
           && appRows("系统剪贴板", "系统剪贴板设置") == 1);
+    const auto hasNativeIcon = [&](const SearchResult& row) {
+        const QSize size(28, 28);
+        const auto shown = row.icon.pixmap(size).toImage();
+        const auto letter = Utils::letterIcon(row.title, QColor(31, 141, 160)).pixmap(size).toImage();
+        return !shown.isNull() && shown != letter;
+    };
+    if (!iconFixture.aumid.isEmpty()) {
+        query(iconFixture.name);
+        bool foundIcon = false;
+        for (int i = 0; i < window.resultCount(); ++i) {
+            const auto& row = window.resultAt(i);
+            if (row.kind == SearchResult::App && row.extra == iconFixture.launchPath)
+                foundIcon = row.appIconPath.isEmpty() && hasNativeIcon(row);
+        }
+        check("打包应用旧索引图标丢失时从 Windows Shell 补图", foundIcon);
+    }
+    const auto recycleBin = SysTools::systemEntry(QStringLiteral("recycle-bin"));
+    check("回收站按中文、拼音、首字母和英文可查",
+          appRows("回收站", recycleBin.name) == 1 && appRows("huishouzhan", recycleBin.name) == 1
+          && appRows("hsz", recycleBin.name) == 1 && appRows("recycle bin", recycleBin.name) == 1);
+    query(QStringLiteral("recycle bin"));
+    bool recycleBinHasIcon = false;
+    for (int i = 0; i < window.resultCount(); ++i) {
+        const auto& row = window.resultAt(i);
+        if (row.kind == SearchResult::App && row.systemId == recycleBin.systemId) {
+            recycleBinHasIcon = row.target == recycleBin.target && hasNativeIcon(row);
+            window.resultAction(i, true);
+            break;
+        }
+    }
+    const auto pinnedBin = PinnedApps::fromTarget(QStringLiteral("system:recycle-bin"));
+    check("回收站使用原生图标和可固定的系统入口",
+          recycleBinHasIcon && recycleBin.target == QLatin1String("shell:RecycleBinFolder")
+          && SysTools::launchCommand(recycleBin).target == recycleBin.target
+          && PinnedApps::isPinned(pinnedBin) && PinnedApps::targetExists(pinnedBin)
+          && !PinnedApps::canRunAdmin(pinnedBin) && PinnedApps::revealLabel(pinnedBin).isEmpty()
+          && !PinnedApps::supportsTarget(QStringLiteral("shell:unknown")));
     if (hasTerminal)
         check("注册的 Windows 终端使用独立别名", appRows("terminal", "Windows 终端") == 1);
     else
