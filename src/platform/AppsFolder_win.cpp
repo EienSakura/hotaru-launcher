@@ -16,7 +16,7 @@ namespace Platform {
 
 namespace {
 
-// 一个 AppsFolder 条目能自报"我的图标从哪儿抽"。拿不到就留空，让上层退到字母图标。
+// 查询可直接提取的图标资源，供 Shell 项图像提取失败时使用。
 void iconSourceOf(IShellItem* item, QString* src, int* index)
 {
     // IShellItem 自己没有 GetIDList —— 这个自由函数才是那条路（它对 CLSID_ShellItem 造出来的
@@ -31,7 +31,7 @@ void iconSourceOf(IShellItem* item, QString* src, int* index)
         IExtractIconW* ei = nullptr;
         // hwndOwner 要给真窗口：这台实测传 nullptr 时 43 颗一颗图标都拿不到，
         // 换成 GetDesktopWindow() 之后 65 颗里 17 颗拿到了。剩下的还是拿不到
-        //（打包应用的图标 handler 不走 IExtractIcon 这条路）—— 那批由上层退到字母图标，不留空白。
+        //（部分打包应用的图标 handler 不提供 IExtractIcon 资源）。
         const HRESULT ur = parent->GetUIObjectOf(GetDesktopWindow(), 1, &child, IID_IExtractIconW,
                                                  nullptr, reinterpret_cast<void**>(&ei));
         if (SUCCEEDED(ur) && ei) {

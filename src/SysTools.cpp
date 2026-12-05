@@ -15,6 +15,10 @@
 
 namespace {
 
+#ifdef _WIN32
+constexpr QLatin1StringView recycleBinTarget("shell:RecycleBinFolder");
+#endif
+
 // 一条系统面板/工具：target 直接交给 ShellExecute，所以 .cpl/.msc/ms-settings:/裸 exe 都行。
 // 名字必须是中文 —— 搜索框那侧靠拼音匹配（"renwuguanliqi"/"rwglq" 要能命中"任务管理器"）。
 //
@@ -108,6 +112,17 @@ static QVector<Entry> catalog()
       << tool(QStringLiteral("文件资源管理器"), QStringLiteral("../explorer.exe"), {"资源管理器"})
       << tool(QStringLiteral("启用或关闭 Windows 功能"), QStringLiteral("optionalfeatures.exe"), {"windows 功能"});
 
+#ifdef _WIN32
+    Entry recycleBin;
+    recycleBin.name = QStringLiteral("回收站");
+    recycleBin.target = recycleBinTarget;
+    recycleBin.category = QStringLiteral("system");
+    recycleBin.systemId = QStringLiteral("recycle-bin");
+    recycleBin.aliases = {QStringLiteral("recycle bin"), QStringLiteral("recyclebin")};
+    recycleBin.description = QStringLiteral("在文件资源管理器中打开回收站");
+    v << recycleBin;
+#endif
+
     auto hosts = tool(QStringLiteral("Hosts 文件"), QStringLiteral("drivers/etc/hosts"), {"host", "主机映射"});
     if (tool({}, QStringLiteral("notepad.exe")).target.isEmpty())
         hosts.target.clear();
@@ -198,11 +213,20 @@ Entry launchCommand(Entry entry)
 
 bool launchAction(const Entry& entry, bool admin)
 {
-    if (!QFileInfo::exists(entry.target) || (admin && entry.systemId != QLatin1String("hosts")))
+    if (!isActionAvailable(entry) || (admin && entry.systemId != QLatin1String("hosts")))
         return false;
     const auto command = launchCommand(entry);
     return admin ? Platform::launchAsAdmin(command.target, command.args)
                  : Platform::launch(command.target, command.args, {}, true);
+}
+
+bool isActionAvailable(const Entry& entry)
+{
+#ifdef _WIN32
+    if (entry.systemId == QLatin1String("recycle-bin") && entry.target == recycleBinTarget)
+        return true;
+#endif
+    return QFileInfo::exists(entry.target);
 }
 
 bool aliasMatches(const Entry& app, const QString& query)

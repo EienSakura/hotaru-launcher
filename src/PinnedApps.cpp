@@ -462,7 +462,7 @@ bool supportsTarget(const QString& path)
 {
     if (isAppsFolderTarget(path)) return registeredApp(path);
     if (SysTools::isSettingsTarget(path)) return true;
-    if (const auto entry = systemEntry(path); !entry.systemId.isEmpty()) return QFileInfo::exists(entry.target);
+    if (const auto entry = systemEntry(path); !entry.systemId.isEmpty()) return SysTools::isActionAvailable(entry);
     if (path.startsWith(QLatin1String("shell:"), Qt::CaseInsensitive)
         || path.startsWith(QLatin1String("ms-settings:"), Qt::CaseInsensitive)
         || path.startsWith(QLatin1String(systemPrefix), Qt::CaseInsensitive))
@@ -535,8 +535,10 @@ bool createGroup(const QString& title, int row, int column, QString* error)
 
 QString revealTarget(const PinnedApp& app)
 {
-    if (isSystemTarget(app))
-        return systemEntry(app.targetPath).target;
+    if (isSystemTarget(app)) {
+        const auto target = systemEntry(app.targetPath).target;
+        return QFileInfo(target).isAbsolute() ? target : QString();
+    }
     if (targetType(app)==QLatin1String("lnk")) {
         const auto link=Platform::shortcutInfo(app.targetPath);
         if (QFileInfo::exists(link.target)) return link.target;

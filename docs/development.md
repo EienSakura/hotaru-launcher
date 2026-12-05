@@ -4,7 +4,7 @@
 
 ## 技术栈与模块
 
-当前开发目标为 Windows x64，使用 C++20、Qt 6.10.2、CMake 3.24 及以上版本和 Visual Studio 2022。Qt、libarchive 和 bit7z 通过 `vcpkg.json` 清单管理。当前源码版本为 `1.1.1`，版本信息从 `ltool.iss` 读取。
+当前开发目标为 Windows x64，使用 C++20、Qt 6.10.2、CMake 3.24 及以上版本和 Visual Studio 2022。Qt、libarchive 和 bit7z 通过 `vcpkg.json` 清单管理。当前源码版本为 `1.1.2`，版本信息从 `ltool.iss` 读取。
 
 | 模块 | 职责 |
 | --- | --- |
