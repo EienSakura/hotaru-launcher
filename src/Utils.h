@@ -113,8 +113,9 @@ QString darkMenuStyle();
 // 挂在某个窗口的样式表管不到它，只有 qApp 那一份能盖住。
 QString darkTipStyle();
 
-// 运行日志：追加一行到 %APPDATA%/ltool/log.txt
+// 在数据目录的 log.txt 追加一行。需要确认写入成功的调用方使用 tryLog。
 void log(const QString& msg);
+bool tryLog(const QString& msg);
 
 // 控制台输出解码：winget 一类程序混着 UTF-8 和本地 ANSI(GBK)，整行 UTF-8 解不动就退回本地编码。
 // feed() 只返回已经完整的行，半行留在内部等下一块，避免跨读取边界时误判编码。

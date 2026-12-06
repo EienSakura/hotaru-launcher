@@ -586,12 +586,18 @@ void trayNote(const QString& title, const QString& msg, int msec)
 
 void log(const QString& msg)
 {
+    tryLog(msg);
+}
+
+bool tryLog(const QString& msg)
+{
     QFile f(dataDir() + "/log.txt");
     if (!f.open(QIODevice::Append | QIODevice::Text))
-        return;
-    f.write(QString("[%1] %2\n")
-                .arg(QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss"), msg)
-                .toUtf8());
+        return false;
+    const QByteArray line = QString("[%1] %2\n")
+        .arg(QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss"), msg)
+        .toUtf8();
+    return f.write(line) == line.size() && f.flush();
 }
 
 QString ConsoleLines::decode(const QByteArray& line)
