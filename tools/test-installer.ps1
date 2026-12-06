@@ -59,6 +59,7 @@ Write-Output "PASS $version 首次安装、启动和运行库"
 $upgradeFixtures = @{
     '1.1.1' = @{ Version = '1.1.0'; Hash = '726AA64E7948E879ADF3F52579FE5C1819121EA91DA2181D8936F58E925A0CB1' }
     '1.1.2' = @{ Version = '1.1.1'; Hash = '59ACAE33BD0A2D3958CD3BA9B4E93C06C470F5CF7B68CC880D69A1C15FBBFAA4' }
+    '1.1.3' = @{ Version = '1.1.2'; Hash = '91C33081BE850891DE3AD29275EDA57037DC59199EEB03132459F8EA76B06440' }
 }
 $previousRelease = $upgradeFixtures[$version]
 if ($previousRelease) {

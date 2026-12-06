@@ -10,6 +10,7 @@
 #include "platform/CtrlTap.h"
 #include "platform/ResidentLock.h"
 #include "BuildChannel.h"
+#include "CrashDiagnostics.h"
 #include <QTemporaryDir>
 #include "platform/Paths.h"
 #include "platform/Launch.h"
@@ -99,6 +100,7 @@ int runHotaruSettingsSelftest(const QStringList&);
 
 #include <functional>
 #include <cmath>
+#include <cstring>
 
 #include <windows.h>
 #include <dwmapi.h>
@@ -753,10 +755,29 @@ static bool loadOffscreenPreviewFont()
 
 int main(int argc, char* argv[])
 {
+    const bool noImeRequested = argc > 1 && std::strcmp(argv[1], CrashDiagnostics::noImeFlag) == 0;
+    const bool noImeEnabled = noImeRequested && CrashDiagnostics::disableImeForProcess();
+    if (noImeRequested) {
+        std::move(argv + 2, argv + argc + 1, argv + 1);
+        --argc;
+    }
     // libarchive 在 UTF-8 和窄字符之间转文件名时用的是 C 运行时 locale，而 Qt 不会去设它：
     // 默认 "C" 下任何非 ASCII 名字都转不过去，压缩带中文名的东西会直接失败。
     setlocale(LC_CTYPE, "");
     const QString command = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QString();
+    if (command == "--hotaru-crash-test") {
+        QCoreApplication cli(argc, argv);
+        QTemporaryDir fixture;
+        if (!fixture.isValid())
+            return 2;
+        qputenv(BuildChannel::dataOverride, fixture.path().toUtf8());
+        if (noImeRequested) {
+            std::printf("%s Windows process IME opt-out\n", noImeEnabled ? "PASS" : "FAIL");
+            if (!noImeEnabled)
+                return 1;
+        }
+        return CrashDiagnostics::selftest();
+    }
     if (command == "--hotaru-channel-info") {
         QCoreApplication cli(argc, argv);
         std::printf("%s %s\n", qPrintable(BuildChannel::appId()), LTOOL_VERSION);
@@ -912,6 +933,8 @@ int main(int argc, char* argv[])
         }
     }
 #endif
+    ResidentLock residentLock;
+    CrashDiagnostics::ResidentRun residentRun;
     QApplication app(argc, argv);
     // 数据目录搬家：老 %APPDATA%\ltool → 软件目录下的 data\（他 2026-10-21 点名"不要放在 C 盘"）。
     // **只在"正常启动"那一次做**（命令行里没有任何 `--` 旗标）：否则我拿构建目录那份 exe 跑一条
@@ -933,12 +956,16 @@ int main(int argc, char* argv[])
             return 2;
         qputenv(BuildChannel::dataOverride, loopFixture->path().toUtf8());
     }
-    ResidentLock residentLock;
+    QString residentKey;
     QLocalServer server;
     if (!oneShotCommand(primary) && !inLoopSelftest) {
         const auto name = hotaruInstanceKey();
         const auto acquired = name.isEmpty() ? ResidentLock::Error : residentLock.acquire(name);
         if (acquired == ResidentLock::Existing) {
+            if (noImeRequested) {
+                std::fputs("请先从托盘退出 Hotaru，再用 --no-ime 启动。\n", stderr);
+                return 1;
+            }
             if (loginStart)
                 return 0;
             QByteArray request = "show\n";
@@ -952,6 +979,7 @@ int main(int argc, char* argv[])
             std::fputs("Hotaru 已运行，但暂时无法连接。\n", stderr);
             return 1;
         }
+        residentKey = name;
         server.setSocketOptions(QLocalServer::UserAccessOption);
         if (acquired != ResidentLock::Owner || !server.listen(name)) {
             std::fputs("无法建立 Hotaru 的单实例通道。\n", stderr);
@@ -968,6 +996,8 @@ int main(int argc, char* argv[])
     QApplication::setOrganizationName("Hotaru");
     QApplication::setApplicationName(BuildChannel::appId());
     QApplication::setApplicationDisplayName(BuildChannel::displayName());
+    if (!residentKey.isEmpty())
+        residentRun.begin(residentKey, noImeRequested, noImeEnabled);
     QApplication::setWindowIcon(Utils::appIcon());
     // 常驻托盘：最后一个窗口关闭（比如关掉设置页）不能退出程序
     app.setQuitOnLastWindowClosed(false);
@@ -6645,6 +6675,7 @@ int main(int argc, char* argv[])
     QObject::connect(&win, &SearchWindow::hotkeyChanged, &win, applyHotkeyChange);
     QObject::connect(&win, &SearchWindow::hotkeyCaptureActive, &win, setHotkeyCapturePaused);
     const int rc = app.exec();
+    residentRun.setExitCode(rc);
     if (args.contains("--toggle"))
         return toggleBad;
     if (args.contains("--capgeo"))

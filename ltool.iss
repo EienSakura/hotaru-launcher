@@ -4,7 +4,7 @@
 
 #define MyAppName "Hotaru"
 #define MyAppGuid "{CF203ED4-8238-4B70-BB92-E4E7B2D3BE71}"
-#define MyAppVersion "1.1.2"
+#define MyAppVersion "1.1.3"
 #define MyAppPublisher "Hotaru"
 #define MyAppExeName "Hotaru.exe"
 

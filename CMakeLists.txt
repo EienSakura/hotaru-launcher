@@ -360,6 +360,7 @@ endif()
 # ---- 主程序与独立自测 ----
 qt_add_executable(ltool WIN32
     src/main.cpp
+    src/CrashDiagnostics.cpp
     src/HotaruSelftest.cpp
     src/HotaruSettingsSelftest.cpp
     src/HotaruStartupSelftest.cpp
@@ -375,7 +376,7 @@ target_compile_definitions(ltool PRIVATE
     HOTARU_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
     HOTARU_VERSION_MINOR=${PROJECT_VERSION_MINOR}
     HOTARU_VERSION_PATCH=${PROJECT_VERSION_PATCH})
-target_link_libraries(ltool PRIVATE ltoolcore)
+target_link_libraries(ltool PRIVATE ltoolcore imm32 wevtapi)
 ltool_target_setup(ltool)
 
 if(HOTARU_LAN_PREVIEW)
